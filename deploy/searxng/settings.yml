@@ -1,0 +1,56 @@
+# SearxNG for the paper assistant's web fallback (internal service, JSON API only).
+# Image: searxng/searxng:2026.11.9-57ff753ad
+# Mount this directory at /etc/searxng. Provide the secret via the SEARXNG_SECRET env var;
+# the placeholder below is rejected by SearxNG at startup, so it cannot run with a known key.
+
+use_default_settings:
+  engines:
+    # Only engines that work without API keys and are useful for research questions.
+    keep_only:
+      - duckduckgo
+      - yahoo
+      - wikipedia
+      - arxiv
+      - semantic scholar
+      - google scholar
+      - crossref
+
+general:
+  instance_name: "paperqa-searxng"
+  debug: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "en"
+  # json is required by paperqa.tools.web (GET /search?q=...&format=json)
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  base_url: false
+  secret_key: "ultrasecretkey"  # overwritten by ${SEARXNG_SECRET}
+  limiter: false                # internal use only: the app is the sole client
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+
+outgoing:
+  request_timeout: 6.0
+  max_request_timeout: 9.0
+
+engines:
+  # Disabled by default upstream; enabled here.
+  - name: yahoo
+    engine: yahoo
+    shortcut: yh
+    disabled: false
+
+  - name: crossref
+    engine: crossref
+    shortcut: cr
+    timeout: 8
+    disabled: false

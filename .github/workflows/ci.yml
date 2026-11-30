@@ -1,0 +1,345 @@
+name: CI
+
+# Every push to main and every pull request:
+#   leak-check      secrets / internal addresses / forbidden files must never be committed
+#   tests           unit tests with a Postgres service container
+#   lambda-package  build the Lambda zips, check size limits, import them on arm64, lint the SAM template
+#   image           Docker image (optional self-hosted path) + prod compose / Caddyfile validation
+#   eval-subset     20-question evaluation gate against ci/baseline.json
+# Deploy (.github/workflows/deploy.yml) runs after this succeeds on main.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+  # Embedding models (must match the snapshot; restore warns otherwise) - cached between runs.
+  DENSE_MODEL: BAAI/bge-small-en-v1.5
+  SPARSE_MODEL: Qdrant/bm25
+  RERANK_MODEL: Xenova/ms-marco-MiniLM-L-6-v2
+
+jobs:
+  leak-check:
+    name: Leak check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: gitleaks (full history)
+        run: |
+          # zricethezav/gitleaks:v8.28.0, pinned by digest
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks@sha256:cdbb7c955abce02001a9f6c9f602fb195b7fadc1e812065883f695d1eeaba854 \
+            git /repo --redact --no-banner --exit-code 1
+      - name: Internal addresses (files + full history)
+        env:
+          # Empty on forks and when unset: the check is skipped then.
+          OLLAMA_URL: ${{ secrets.OLLAMA_URL }}
+        run: |
+          if [ -z "$OLLAMA_URL" ]; then
+            echo "::notice::OLLAMA_URL secret not available (fork or not configured) - address check skipped"; exit 0
+          fi
+          # Case-insensitive, binary files included, URL + hostname + registrable domain, every
+          # commit on every ref. Prints file:line / commit+file only, never the value.
+          bash scripts/check-leaks.sh || { echo "::error title=Internal address committed::see the list above"; exit 1; }
+      - name: Forbidden files
+        run: |
+          bad=$(git ls-files | grep -E '(^|/)\.env$|(^|/)\.env\.[^e][^/]*$|\.pem$|\.key$|\.p12$|paperqa-snapshot.*\.tar\.gz$|index-bundle\.tar\.(gz|zst)(\.sha256)?$|\.snapshot$|(^|/)\.ci-cache/|(^|/)build/' || true)
+          if [ -n "$bad" ]; then
+            echo "::error title=Forbidden files tracked::"; echo "$bad"; exit 1
+          fi
+          echo "ok"
+
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      # Lets the DB-backed tests run instead of skipping.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: paperqa
+          POSTGRES_PASSWORD: paperqa
+          POSTGRES_DB: paperqa
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U paperqa"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      POSTGRES_DSN: postgresql://paperqa:paperqa@localhost:5432/paperqa
+      DATA_DIR: ${{ github.workspace }}/.ci-cache/data
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: Install
+        run: uv pip install --system -e ".[dev]"
+      - name: Cache embedding models
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ci-cache/data/models
+          key: fastembed-v2-${{ env.DENSE_MODEL }}-${{ env.SPARSE_MODEL }}-${{ env.RERANK_MODEL }}
+      - name: Create schema
+        run: python -c "from paperqa import db; db.init_schema()"
+      - name: pytest
+        run: python -m pytest -q -rs
+
+  lambda-package:
+    name: Lambda package (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Build zips (fails if over the 50 MB / 250 MB limits)
+        run: bash deploy/aws/build.sh
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        with:
+          platforms: arm64
+      - name: Import inside the arm64 Lambda image
+        run: |
+          docker run --rm --platform linux/arm64 -v "$PWD/build/lambda:/build:ro" --entrypoint /bin/sh \
+            public.ecr.aws/lambda/python:3.12 -c '
+              export PYTHONPATH=/build/function:/build/layer/python
+              python3 -c "import onnxruntime, numpy, fastembed, paperqa.config; print(\"deps ok\")"
+              if [ -f /build/function/paperqa/serverless/lambda_app.py ]; then
+                SERVING_BACKEND=serverless python3 -c "import paperqa.serverless.lambda_app; print(\"lambda_app ok\")"
+              fi'
+      - name: Lint SAM templates
+        run: |
+          uv pip install --system aws-sam-cli cfn-lint
+          sam validate --lint --region us-east-1 --template-file deploy/aws/template.yaml
+          cfn-lint deploy/aws/template.yaml deploy/aws/github-oidc.yaml
+          size=$(wc -c < deploy/aws/template.yaml)
+          [ "$size" -lt 51200 ] || { echo "::error::template.yaml is $size bytes; inline deploys need < 51,200"; exit 1; }
+
+  image:
+    name: Docker image + prod config (optional self-hosted path)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build (no push)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: false
+          load: true
+          tags: paperqa:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke-test the image
+        run: docker run --rm paperqa:ci python -c "import paperqa.config, paperqa.ingest, paperqa.eval.answers, paperqa.api.app"
+      - name: Validate production compose + Caddyfile
+        run: |
+          cp .env.example .env
+          for profiles in "" ingest local-llm jobs "ingest,local-llm,jobs"; do
+            COMPOSE_PROFILES="$profiles" docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml config -q
+          done
+          COMPOSE_PROFILES=local-llm docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml -f docker-compose.gpu.yml config -q
+          validate() {
+            docker run --rm -e DOMAIN="$1" -e TLS_MODE=auto -e ADMIN_AUTH="$2" -e ADMIN_PASSWORD_HASH="$3" \
+              -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+              caddy:2.10.2-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+          }
+          # Dummy bcrypt-shaped value, not a real password hash (literal $ on purpose).
+          # shellcheck disable=SC2016
+          dummy='$2a$14$0000000000000000000000000000000000000000000000000000.'
+          for domain in ":80" "paperqa.example.com"; do
+            validate "$domain" off ""
+            validate "$domain" on "$dummy"
+            # Fail closed: basic auth without a hash must refuse to start.
+            if validate "$domain" on "" >/dev/null 2>&1; then
+              echo "::error::Caddy started with ADMIN_AUTH=on and no ADMIN_PASSWORD_HASH"; exit 1
+            fi
+          done
+
+  eval-subset:
+    name: Eval subset (regression gate)
+    needs: tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    env:
+      SYSTEM: ${{ vars.EVAL_SYSTEM || 'agent' }}    # plain | plain_hybrid | agent_nocheck | agent
+      EVAL_SUBSET: "20"
+      EVAL_MARGIN: "0.05"
+      SNAPSHOT_SOURCE: ${{ vars.SNAPSHOT_SOURCE }}   # pinned corpus, e.g. gh-release:index-20261201
+      # Your Ollama server (secret). Without it (forks, not configured) the job falls back to a
+      # CPU Ollama on the runner with a small model - slower, and compared against a different baseline.
+      REMOTE_OLLAMA_URL: ${{ secrets.OLLAMA_URL }}
+      REMOTE_MODEL: ${{ vars.CI_MODEL || 'gemma4:latest' }}
+      LOCAL_MODEL: qwen2.5:3b
+      LLM_TIMEOUT_S: "300"
+      # Web fallback off: keeps the gate deterministic and independent of live search results.
+      # Connection refused on a closed port makes web search fail fast.
+      SEARXNG_URL: http://127.0.0.1:9
+      POSTGRES_DSN: postgresql://paperqa:paperqa@localhost:5432/paperqa
+      QDRANT_URL: http://localhost:6333
+      DATA_DIR: ${{ github.workspace }}/.ci-cache/data
+      OLLAMA_MODELS_DIR: ${{ github.workspace }}/.ci-cache/ollama
+      SNAPSHOT_CACHE_DIR: ${{ github.workspace }}/.ci-cache/snapshot
+      COMPOSE_FILE: docker-compose.yml:ci/docker-compose.ci.yml
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Preflight (skip when test set or snapshot is missing)
+        id: pre
+        run: |
+          run=true
+          if [ ! -s data/testset/questions.jsonl ]; then
+            msg="data/testset/questions.jsonl is not committed yet - eval subset skipped."
+            echo "::notice title=Eval subset skipped::$msg"; echo "- $msg" >> "$GITHUB_STEP_SUMMARY"; run=false
+          fi
+          if [ -z "$SNAPSHOT_SOURCE" ]; then
+            msg="Repository variable SNAPSHOT_SOURCE is not set (no pinned corpus snapshot) - eval subset skipped. See docs/deploy.md."
+            echo "::notice title=Eval subset skipped::$msg"; echo "- $msg" >> "$GITHUB_STEP_SUMMARY"; run=false
+          fi
+          if [ -n "$REMOTE_OLLAMA_URL" ]; then llm=remote; model="$REMOTE_MODEL"; else llm=local; model="$LOCAL_MODEL"; fi
+          baseline="ci/baseline.${llm}.json"
+          if [ -f "$baseline" ]; then
+            has_baseline=true
+          else
+            has_baseline=false
+            msg="$baseline is missing - the eval runs but nothing is compared. Commit this run's summary as the baseline (ci/README.md)."
+            echo "::warning title=No CI baseline::$msg"; echo "- $msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo "run=$run"; echo "llm=$llm"; echo "model=$model"
+            echo "baseline=$baseline"; echo "has_baseline=$has_baseline"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: steps.pre.outputs.run == 'true'
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        if: steps.pre.outputs.run == 'true'
+        with:
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: Install
+        if: steps.pre.outputs.run == 'true'
+        run: uv pip install --system -e .
+
+      - name: Cache corpus snapshot
+        if: steps.pre.outputs.run == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ci-cache/snapshot
+          key: snapshot-v1-${{ env.SNAPSHOT_SOURCE }}
+      - name: Cache embedding models
+        if: steps.pre.outputs.run == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ci-cache/data/models
+          key: fastembed-v2-${{ env.DENSE_MODEL }}-${{ env.SPARSE_MODEL }}-${{ env.RERANK_MODEL }}
+      - name: Cache Ollama model (local fallback only)
+        if: steps.pre.outputs.run == 'true' && steps.pre.outputs.llm == 'local'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ci-cache/ollama
+          key: ollama-0.12.6-${{ env.LOCAL_MODEL }}
+
+      - name: Start Postgres + Qdrant
+        if: steps.pre.outputs.run == 'true'
+        run: |
+          cp .env.example .env
+          mkdir -p "$DATA_DIR/models" "$SNAPSHOT_CACHE_DIR" "$OLLAMA_MODELS_DIR"
+          docker compose up -d --wait --wait-timeout 300 postgres qdrant
+
+      - name: LLM endpoint
+        if: steps.pre.outputs.run == 'true'
+        run: |
+          if [ "${{ steps.pre.outputs.llm }}" = remote ]; then
+            # Never printed; GitHub masks the secret and it only goes into the job environment.
+            echo "OLLAMA_URL=$REMOTE_OLLAMA_URL" >> "$GITHUB_ENV"
+          else
+            docker compose --profile local-llm up -d --wait --wait-timeout 300 ollama
+            docker compose exec -T ollama ollama pull "$LOCAL_MODEL"
+            echo "OLLAMA_URL=http://localhost:11434" >> "$GITHUB_ENV"
+          fi
+          echo "SMALL_MODEL=${{ steps.pre.outputs.model }}" >> "$GITHUB_ENV"
+          echo "STRONG_MODEL=${{ steps.pre.outputs.model }}" >> "$GITHUB_ENV"
+
+      - name: Restore corpus snapshot
+        if: steps.pre.outputs.run == 'true'
+        run: bash scripts/snapshot_restore.sh "$SNAPSHOT_SOURCE"
+
+      - name: Run ${{ env.EVAL_SUBSET }}-question subset (${{ env.SYSTEM }})
+        if: steps.pre.outputs.run == 'true'
+        run: |
+          mkdir -p results/ci
+          args=(--system "$SYSTEM" --subset "$EVAL_SUBSET" --out results/ci)
+          if [ "${{ steps.pre.outputs.has_baseline }}" = true ]; then
+            args+=(--baseline "${{ steps.pre.outputs.baseline }}" --margin "$EVAL_MARGIN")
+          fi
+          python -m paperqa.eval.answers "${args[@]}"
+
+      - name: Report
+        if: always() && steps.pre.outputs.run == 'true'
+        env:
+          BASELINE: ${{ steps.pre.outputs.baseline }}
+          LLM: ${{ steps.pre.outputs.llm }}
+        run: |
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import glob, json, os
+          runs = sorted(glob.glob("results/ci/summary_*.json"), key=os.path.getmtime)
+          if not runs:
+              print("No eval summary was written (the run failed before scoring)."); raise SystemExit
+          cur = json.load(open(runs[-1]))
+          bp = os.environ["BASELINE"]
+          base = json.load(open(bp)) if os.path.exists(bp) else {}
+          fmt = lambda v: "-" if v is None else (f"{v:.3f}" if isinstance(v, float) else str(v))
+          print(f"### Eval subset: `{os.environ['SYSTEM']}`, {cur['n']} questions, {os.environ['LLM']} LLM `{os.environ['SMALL_MODEL']}`\n")
+          print(f"| metric | this run | baseline ({bp}) |\n|---|---|---|")
+          for k in ("correctness", "faithfulness", "citation_accuracy", "abstention_accuracy",
+                    "false_abstention_rate", "routing_accuracy", "latency_p50_s", "latency_p95_s"):
+              print(f"| {k} | {fmt(cur.get(k))} | {fmt(base.get(k))} |")
+          if base:
+              print(f"\nGate: fail if correctness < {fmt(base.get('correctness'))} - {os.environ['EVAL_MARGIN']}.")
+          else:
+              print(f"\nNo baseline committed: download the `eval-subset` artifact and commit its summary_*.json as {bp}.")
+          EOF
+
+      - name: Service logs on failure
+        if: failure() && steps.pre.outputs.run == 'true'
+        run: docker compose logs --tail 200 postgres qdrant
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.pre.outputs.run == 'true'
+        with:
+          name: eval-subset
+          path: results/ci/
+          if-no-files-found: ignore
+
+      # Ollama writes the model cache as root; make it readable for the cache save step.
+      - name: Fix cache ownership
+        if: always() && steps.pre.outputs.run == 'true'
+        run: sudo chown -R "$(id -u):$(id -g)" .ci-cache || true

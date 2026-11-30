@@ -1,0 +1,202 @@
+name: Daily index
+
+# Once a day on a GitHub runner (free for public repos, ~10-15 min per run), in two jobs:
+#   index        NO AWS credentials. Restores the newest corpus snapshot into Postgres + Qdrant
+#                containers, starts GROBID, ingests new arXiv papers (untrusted PDFs) with locked
+#                dependencies, and - only when something new was indexed - publishes a release
+#                index-YYYYMMDD with the new snapshot and the serverless index bundle.
+#   point-lambda needs: index. AWS OIDC only, never touches a PDF: runs deploy/aws/set-index.sh
+#                (CloudFormation parameter update; the next cold start loads the new bundle).
+# Release assets are public: they contain only the papers/chunks tables, the Qdrant `chunks`
+# collection and the exported bundle - never traces, feedback, caches or configuration.
+on:
+  schedule:
+    - cron: "17 4 * * *"   # 04:17 UTC
+  workflow_dispatch:
+    inputs:
+      force_publish:
+        description: Publish a new index release even if no new papers were indexed
+        type: boolean
+        default: false
+      bootstrap_source:
+        description: Snapshot to start from when no index-* release exists yet (gh-release:<tag>, https://...)
+        required: false
+        default: ""
+
+permissions: {}
+
+# One index run at a time (two runs would race on the release tag).
+concurrency:
+  group: index-daily
+  cancel-in-progress: false
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write    # create / prune releases; nothing else
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      sha: ${{ steps.publish.outputs.sha }}
+    env:
+      GH_REPO: ${{ github.repository }}
+      POSTGRES_DSN: postgresql://paperqa:paperqa@localhost:5432/paperqa
+      QDRANT_URL: http://localhost:6333
+      GROBID_URL: http://localhost:8070
+      DATA_DIR: ${{ github.workspace }}/.ci-cache/data
+      DENSE_MODEL: BAAI/bge-small-en-v1.5
+      SPARSE_MODEL: Qdrant/bm25
+      RERANK_MODEL: Xenova/ms-marco-MiniLM-L-6-v2
+      # paperqa runs from the checkout; only the locked dependencies are installed.
+      PYTHONPATH: ${{ github.workspace }}/src
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: ci/requirements-ingest.lock
+      - name: Install (locked, hash-checked)
+        run: uv pip install --system --require-hashes -r ci/requirements-ingest.lock
+      - name: Cache embedding models
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .ci-cache/data/models
+          key: fastembed-index-v1-${{ env.DENSE_MODEL }}-${{ env.SPARSE_MODEL }}-${{ env.RERANK_MODEL }}
+
+      - name: Find the newest snapshot
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP: ${{ inputs.bootstrap_source || vars.SNAPSHOT_SOURCE }}
+        run: |
+          latest=$(gh release list --limit 100 --json tagName -q '.[].tagName' | grep -E '^index-[0-9]{8}' | sort -r | head -n1 || true)
+          if [ -n "$latest" ]; then
+            src="gh-release:$latest"
+          elif [ -n "$BOOTSTRAP" ]; then
+            src="$BOOTSTRAP"
+          else
+            echo "::notice title=Daily index skipped::No index-* release and no bootstrap snapshot yet. Publish the first one with 'make publish-index' (docs/deploy.md)."
+            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "starting from $src"
+          echo "source=$src" >> "$GITHUB_OUTPUT"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Start Postgres, Qdrant, GROBID
+        if: steps.src.outputs.run == 'true'
+        run: |
+          cp .env.example .env
+          mkdir -p "$DATA_DIR/models"
+          docker compose up -d --wait --wait-timeout 300 postgres qdrant
+          docker compose up -d grobid
+
+      - name: Restore snapshot
+        if: steps.src.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ steps.src.outputs.source }}
+        run: bash scripts/snapshot_restore.sh "$SOURCE"
+
+      # Untrusted input (arXiv PDFs through GROBID): no GitHub token and no cloud credentials here.
+      - name: Ingest new papers
+        if: steps.src.outputs.run == 'true'
+        id: ingest
+        run: |
+          count() { docker compose exec -T postgres psql -U paperqa -d paperqa -tAc "SELECT count(*) FROM papers WHERE status = 'indexed'" | tr -d '[:space:]'; }
+          before=$(count)
+          python -m paperqa.ingest --new-only
+          after=$(count)
+          echo "indexed papers: $before -> $after"
+          echo "new=$((after - before))" >> "$GITHUB_OUTPUT"
+
+      - name: Choose the release tag
+        if: steps.src.outputs.run == 'true' && (steps.ingest.outputs.new != '0' || inputs.force_publish)
+        id: newtag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="index-$(date -u +%Y%m%d)"
+          if gh release view "$tag" >/dev/null 2>&1; then tag="$tag-$(date -u +%H%M)"; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Export snapshot + bundle
+        if: steps.newtag.outputs.tag != ''
+        id: export
+        env:
+          tag: ${{ steps.newtag.outputs.tag }}
+        run: |
+          bash scripts/snapshot_create.sh --strict --tag "$tag" --out build/snapshots
+          python -m paperqa.serverless.export --out build/bundle --archive gz --models --rerank-model "$RERANK_MODEL"
+          (cd build && sha256sum index-bundle.tar.gz > index-bundle.tar.gz.sha256)
+          tar -xzOf "build/snapshots/$tag/paperqa-snapshot.tar.gz" manifest.json > build/manifest.json
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Publish index release
+        if: steps.export.outputs.tag != ''
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.export.outputs.tag }}
+          NEW: ${{ steps.ingest.outputs.new }}
+        run: |
+          gh release create "$TAG" --title "Index $TAG" --notes-file build/manifest.json --latest=false \
+            "build/snapshots/$TAG/paperqa-snapshot.tar.gz" build/index-bundle.tar.gz build/index-bundle.tar.gz.sha256
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$(cut -d' ' -f1 build/index-bundle.tar.gz.sha256)" >> "$GITHUB_OUTPUT"
+          echo "Published $TAG ($NEW new papers)" >> "$GITHUB_STEP_SUMMARY"
+
+      # Only index-YYYYMMDD* releases are pruned, never the one pinned as SNAPSHOT_SOURCE for the CI
+      # eval (pin an eval-* release instead to keep it out of rotation entirely; docs/deploy.md).
+      - name: Keep the newest 14 index releases
+        if: steps.publish.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT_SOURCE: ${{ vars.SNAPSHOT_SOURCE }}
+        run: |
+          pinned=${SNAPSHOT_SOURCE#gh-release:}; pinned=${pinned%%/*}
+          gh release list --limit 200 --json tagName -q '.[].tagName' | grep -E '^index-[0-9]{8}' | sort -r | tail -n +15 |
+            while read -r old; do
+              if [ -n "$pinned" ] && [ "$old" = "$pinned" ]; then echo "keeping $old (SNAPSHOT_SOURCE)"; continue; fi
+              gh release delete "$old" --yes --cleanup-tag
+            done
+
+  point-lambda:
+    needs: index
+    if: needs.index.outputs.tag != '' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write    # AWS OIDC for the parameter update
+    # Shared with the deploy workflow: never update the stack twice at once.
+    concurrency:
+      group: aws-production
+      cancel-in-progress: false
+    env:
+      AWS_REGION: us-east-1
+      APP_NAME: ${{ vars.APP_NAME || 'researchpaper-agentic-rag' }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.index.outputs.tag }}
+      SHA: ${{ needs.index.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy/aws
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: github-index
+      - name: Point the Lambda at the new bundle
+        run: |
+          if ! aws cloudformation describe-stacks --stack-name "$APP_NAME" >/dev/null 2>&1; then
+            echo "::notice::Stack $APP_NAME not deployed yet; the next deploy picks up $TAG."; exit 0
+          fi
+          bash deploy/aws/set-index.sh "$TAG" "https://github.com/$GH_REPO/releases/download/$TAG/index-bundle.tar.gz" "$SHA"

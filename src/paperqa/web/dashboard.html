@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PaperQA Dashboard</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/dashboard.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="topbar">
+    <a class="brand" href="/">PaperQA <small>cited answers from arXiv papers</small></a>
+    <nav aria-label="Main">
+      <a href="/">Chat</a>
+      <a href="/dashboard" aria-current="page">Dashboard</a>
+    </nav>
+  </header>
+
+  <main class="dash" id="main">
+    <div class="dash-head">
+      <h1>Usage, cost and quality</h1>
+      <label for="days">Period
+        <select id="days">
+          <option value="1">Last 24 hours</option>
+          <option value="7">Last 7 days</option>
+          <option value="30" selected>Last 30 days</option>
+          <option value="90">Last 90 days</option>
+          <option value="365">Last year</option>
+        </select>
+      </label>
+    </div>
+    <p class="note" id="status" role="status" aria-live="polite">Loading…</p>
+    <div class="health" id="health" aria-label="Service health"></div>
+
+    <section aria-labelledby="totals-h">
+      <h2 id="totals-h" class="sr-only">Totals</h2>
+      <div class="tiles" id="tiles"></div>
+    </section>
+
+    <section aria-labelledby="routes-h">
+      <h2 id="routes-h">Cost and latency per question type</h2>
+      <div class="table-wrap"><table id="routes"></table></div>
+      <p class="note">Cached answers are excluded. Bars are scaled to the largest value in each column.</p>
+    </section>
+
+    <section aria-labelledby="eval-h">
+      <h2 id="eval-h">Latest evaluation — answers</h2>
+      <div class="table-wrap"><table id="evals"></table></div>
+      <p class="note" id="eval-note"></p>
+    </section>
+
+    <section aria-labelledby="ret-h">
+      <h2 id="ret-h">Latest evaluation — retrieval</h2>
+      <div class="table-wrap"><table id="retrieval"></table></div>
+    </section>
+
+    <section aria-labelledby="recent-h">
+      <h2 id="recent-h">Recent questions</h2>
+      <div class="table-wrap"><table id="recent"></table></div>
+      <p class="note">
+        <button type="button" class="action" id="export">Download feedback as test-set JSONL</button>
+        <span id="export-status" role="status" aria-live="polite"></span>
+      </p>
+    </section>
+
+    <section id="trace" aria-labelledby="trace-h" hidden>
+      <div class="trace-head">
+        <h2 id="trace-h">Trace</h2>
+        <button type="button" id="trace-close">Close</button>
+      </div>
+      <pre class="trace-json" id="trace-json" tabindex="0"></pre>
+    </section>
+  </main>
+</body>
+</html>

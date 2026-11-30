@@ -1,0 +1,6 @@
+# CI only (.github/workflows/ci.yml, eval-subset job): Ollama weights live in a host directory so
+# actions/cache can carry them between runs instead of re-downloading ~2 GB every time.
+services:
+  ollama:
+    volumes: !override
+      - ${OLLAMA_MODELS_DIR:-./.ci-cache/ollama}:/root/.ollama

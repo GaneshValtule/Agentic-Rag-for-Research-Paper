@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PaperQA</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/chat.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#question">Skip to question</a>
+  <header class="topbar">
+    <a class="brand" href="/">PaperQA <small>cited answers from arXiv papers</small></a>
+    <nav aria-label="Main">
+      <a href="/" aria-current="page">Chat</a>
+      <a href="/dashboard">Dashboard</a>
+    </nav>
+  </header>
+
+  <div class="layout">
+    <main class="chat" id="main">
+      <div class="thread" id="thread">
+        <section class="intro" id="intro">
+          <h1>Ask the paper collection</h1>
+          <p>Answers cite the exact passages they rely on. Click a <span class="cite" aria-hidden="true">1</span> marker to read the passage.
+             If the papers do not cover a question, the assistant says so, or answers from clearly labelled web sources.</p>
+          <ul class="examples" aria-label="Example questions">
+            <li><button type="button">How does LoRA initialize its two low-rank matrices?</button></li>
+            <li><button type="button">How do LoRA and QLoRA differ in the precision of the frozen base model weights?</button></li>
+            <li><button type="button">Which papers in the collection published in 2025 mention DPO in their abstract?</button></li>
+          </ul>
+        </section>
+      </div>
+
+      <div class="composer">
+        <form id="ask-form" novalidate>
+          <label for="question" class="sr-only">Your question</label>
+          <div class="box">
+            <textarea id="question" name="question" rows="1" maxlength="1000" required
+                      placeholder="Ask about the papers…" aria-describedby="q-help"></textarea>
+            <button class="send" type="submit" id="send">Ask</button>
+          </div>
+          <div class="opts">
+            <label class="check"><input type="checkbox" id="check-answer" checked> Check the answer against its sources</label>
+            <span id="q-help"><span id="count">0</span>/1000 · Enter to send, Shift+Enter for a new line</span>
+          </div>
+        </form>
+      </div>
+    </main>
+
+    <div class="scrim" id="scrim"></div>
+    <aside class="panel" id="panel" aria-labelledby="panel-title" tabindex="-1">
+      <div class="panel-head">
+        <h2 id="panel-title">Sources</h2>
+        <button type="button" class="close" id="panel-close" aria-label="Close passage">×</button>
+      </div>
+      <div id="panel-body">
+        <p class="empty">Click a citation marker in an answer to see the passage it points to.</p>
+      </div>
+    </aside>
+  </div>
+</body>
+</html>

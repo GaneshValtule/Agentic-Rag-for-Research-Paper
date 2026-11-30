@@ -1,0 +1,13 @@
+.venv
+.git
+.env
+.pytest_cache
+**/__pycache__
+data/pdfs
+data/tei
+data/models
+results
+.ci-cache
+snapshots
+.github
+build

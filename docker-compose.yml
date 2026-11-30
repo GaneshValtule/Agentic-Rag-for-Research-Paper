@@ -1,0 +1,126 @@
+# Backing services start with `docker compose up -d`.
+# Jobs (profile "jobs") run on demand:
+#   docker compose run --rm ingest --max-papers 5
+#   docker compose run --rm eval python -m paperqa.eval.retrieval
+#   docker compose --profile daily up -d ingest-daily      # re-checks arXiv every 24h
+
+x-app: &app
+  build: .
+  image: paperqa:latest
+  env_file: .env
+  environment:
+    # Container-network addresses override the localhost values in .env.
+    POSTGRES_DSN: postgresql://paperqa:paperqa@postgres:5432/paperqa
+    QDRANT_URL: http://qdrant:6333
+    GROBID_URL: http://grobid:8070
+    # Remote Ollama URL comes from .env (OLLAMA_URL_DOCKER, never committed); unset = optional local `ollama` service.
+    OLLAMA_URL: ${OLLAMA_URL_DOCKER:-http://ollama:11434}
+    SEARXNG_URL: http://searxng:8080
+    DATA_DIR: /data
+  volumes:
+    - app_data:/data
+    - ./results:/app/results
+    - ./data/testset:/app/data/testset:ro
+  depends_on: &app_deps
+    postgres: { condition: service_healthy }
+    qdrant: { condition: service_started }
+    grobid: { condition: service_started }
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    ports: ["6333:6333"]
+    volumes: [qdrant_data:/qdrant/storage]
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: paperqa
+      POSTGRES_PASSWORD: paperqa
+      POSTGRES_DB: paperqa
+    ports: ["5432:5432"]
+    volumes: [pg_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperqa"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # PDF -> TEI XML with sections, formulas, tables, figure captions and a separate bibliography.
+  grobid:
+    image: lfoppiano/grobid:0.8.1
+    ports: ["8070:8070"]
+    ulimits:
+      core: 0
+    restart: unless-stopped
+
+  # Self-hosted metasearch for the web fallback (JSON API). Internal only, no host port.
+  searxng:
+    image: searxng/searxng:2026.11.9-57ff753ad
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?set SEARXNG_SECRET in .env}
+    volumes:
+      - ./deploy/searxng:/etc/searxng
+    restart: unless-stopped
+
+  # Optional local LLM server (profile "local-llm"), for offline use or your own GPU.
+  # Not needed when OLLAMA_URL_DOCKER points at a remote Ollama. GPU: see docker-compose.gpu.yml.
+  ollama:
+    image: ollama/ollama:0.12.6
+    profiles: ["local-llm"]
+    ports: ["11434:11434"]
+    volumes: [ollama_models:/root/.ollama]
+    environment:
+      OLLAMA_KEEP_ALIVE: 30m
+    restart: unless-stopped
+
+  # One-shot: pulls SMALL_MODEL and STRONG_MODEL into the ollama volume, then exits.
+  ollama-pull:
+    image: ollama/ollama:0.12.6
+    profiles: ["local-llm"]
+    env_file: .env
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["sh", "-c", "ollama pull \"$${SMALL_MODEL:-qwen2.5:3b}\" && ollama pull \"$${STRONG_MODEL:-qwen2.5:7b}\""]
+    depends_on: [ollama]
+    restart: "no"
+
+  # FastAPI backend + chat page (/) + dashboard (/dashboard). Single worker: the GPU serves one question at a time.
+  api:
+    <<: *app
+    command: ["uvicorn", "paperqa.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports: ["${API_PORT:-8000}:8000"]
+    depends_on:
+      <<: *app_deps
+      searxng: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  ingest:
+    <<: *app
+    profiles: ["jobs"]
+    entrypoint: ["python", "-m", "paperqa.ingest"]
+    command: []
+
+  ingest-daily:
+    <<: *app
+    profiles: ["daily"]
+    entrypoint: ["sh", "-c", "while true; do python -m paperqa.ingest --new-only; sleep 86400; done"]
+    restart: unless-stopped
+
+  eval:
+    <<: *app
+    profiles: ["jobs"]
+    command: ["python", "-m", "paperqa.eval.retrieval"]
+
+volumes:
+  qdrant_data:
+  pg_data:
+  app_data:
+  ollama_models:

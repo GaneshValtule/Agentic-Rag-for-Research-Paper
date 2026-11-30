@@ -1,0 +1,94 @@
+name: Deploy (AWS serverless)
+
+# After CI passes on main: build the Lambda zips, deploy the SAM stack in us-east-1 with
+# short-lived OIDC credentials, upload the code directly (no S3 bucket), smoke-test /health.
+# Manual runs can deploy any ref (rollback = run with an older commit SHA).
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit SHA to deploy (rollback = an older SHA)
+        required: false
+        default: main
+
+permissions:
+  contents: read
+  id-token: write
+
+# Shared with the daily index job: never update the stack twice at once.
+concurrency:
+  group: aws-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Automatic deploys stay off (skipped, not failed) until AWS is set up: the repo variable
+    # AWS_DEPLOY_ROLE_ARN is the switch. A manual run always goes ahead and reports what's missing.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.AWS_DEPLOY_ROLE_ARN != '' &&
+       github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment:
+      name: production
+      url: ${{ steps.deploy.outputs.url }}
+    env:
+      AWS_REGION: us-east-1
+      APP_NAME: ${{ vars.APP_NAME || 'researchpaper-agentic-rag' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || inputs.ref || 'main' }}
+
+      - name: Check configuration
+        env:
+          OLLAMA_URL: ${{ secrets.OLLAMA_URL }}
+          ORIGIN_VERIFY_SECRET: ${{ secrets.ORIGIN_VERIFY_SECRET }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          ROLE: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          missing=()
+          [ -n "$OLLAMA_URL" ] || missing+=("secret OLLAMA_URL")
+          [ -n "$ORIGIN_VERIFY_SECRET" ] || missing+=("secret ORIGIN_VERIFY_SECRET")
+          [ -n "$ADMIN_TOKEN" ] || missing+=("secret ADMIN_TOKEN")
+          [ -n "$ROLE" ] || missing+=("variable AWS_DEPLOY_ROLE_ARN")
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error title=Deploy not configured::missing ${missing[*]} (docs/deploy.md, section 4)"
+            exit 1
+          fi
+
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: github-deploy
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+
+      - name: Build Lambda zips
+        run: bash deploy/aws/build.sh
+
+      - name: Deploy
+        id: deploy
+        env:
+          OLLAMA_URL: ${{ secrets.OLLAMA_URL }}
+          ORIGIN_VERIFY_SECRET: ${{ secrets.ORIGIN_VERIFY_SECRET }}
+          ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          DOMAIN_NAME: ${{ vars.DOMAIN_NAME }}
+          CERTIFICATE_ARN: ${{ vars.CERTIFICATE_ARN }}
+          BUDGET_ALERT_EMAIL: ${{ secrets.BUDGET_ALERT_EMAIL }}
+          MEMORY_SIZE: ${{ vars.LAMBDA_MEMORY_MB }}
+          DAILY_QUESTION_QUOTA: ${{ vars.DAILY_QUESTION_QUOTA }}
+          FEEDBACK_TTL_DAYS: ${{ vars.FEEDBACK_TTL_DAYS }}
+          RESERVED_CONCURRENCY: ${{ vars.RESERVED_CONCURRENCY }}
+        run: bash deploy/aws/deploy.sh

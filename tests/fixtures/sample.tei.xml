@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0" xmlns:xlink="http://www.w3.org/1999/xlink">
+  <teiHeader>
+    <fileDesc>
+      <titleStmt><title level="a" type="main">Low-Rank Adapters for Small Models</title></titleStmt>
+    </fileDesc>
+    <profileDesc>
+      <abstract><div><p>We study low-rank adaptation for small language models.</p></div></abstract>
+    </profileDesc>
+  </teiHeader>
+  <text>
+    <body>
+      <div><head n="1">Introduction</head>
+        <p>Fine-tuning is expensive. Results are in <ref type="table" target="#tab_0">Table 1</ref>.</p>
+      </div>
+      <div><head n="2">Method</head></div>
+      <div><head n="2.1">Low-rank update</head>
+        <p>We write the weight update as a product of two small matrices:</p>
+        <formula xml:id="formula_0">W = W_0 + BA<label>(1)</label></formula>
+        <p>where B and A have rank r, much smaller than the hidden size.</p>
+        <p>Training setup is described next, see <ref type="figure" target="#fig_0">Figure 1</ref>.</p>
+      </div>
+      <div><head n="2.2">Training setup</head>
+        <p>We train for three epochs with a learning rate of 2e-4.</p>
+      </div>
+      <figure xml:id="fig_0"><head>Figure 1</head><label>1</label><figDesc>Loss curves for each rank.</figDesc></figure>
+      <figure type="table" xml:id="tab_0"><head>Table 1</head><label>1</label>
+        <figDesc>Accuracy by rank.</figDesc>
+        <table><row><cell>Rank</cell><cell>Acc</cell></row><row><cell>8</cell><cell>71.2</cell></row></table>
+      </figure>
+    </body>
+    <back>
+      <div type="acknowledgement"><div><head>Acknowledgements</head><p>Thanks to everyone.</p></div></div>
+      <div type="annex"><div><head n="A">Extra results</head><p>More numbers here.</p></div></div>
+      <div type="references"><listBibl>
+        <biblStruct xml:id="b0">
+          <analytic><title level="a" type="main">LoRA: Low-Rank Adaptation of Large Language Models</title>
+            <author><persName><forename type="first">Edward</forename><surname>Hu</surname></persName></author></analytic>
+          <monogr><imprint><date type="published" when="2021"/></imprint></monogr>
+          <idno type="arXiv">arXiv:2106.09685</idno>
+          <note type="raw_reference">E. Hu et al. LoRA. 2021.</note>
+        </biblStruct>
+      </listBibl></div>
+    </back>
+  </text>
+</TEI>

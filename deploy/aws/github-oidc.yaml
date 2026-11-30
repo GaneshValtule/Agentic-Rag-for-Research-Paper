@@ -1,0 +1,220 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  One-time setup: lets GitHub Actions in one repository deploy researchpaper-agentic-rag with short-lived
+  OIDC credentials (no access keys). Deploy once from your laptop or the CloudFormation console:
+    aws cloudformation deploy --region us-east-1 --stack-name researchpaper-agentic-rag-github \
+      --template-file deploy/aws/github-oidc.yaml --capabilities CAPABILITY_NAMED_IAM \
+      --parameter-overrides GitHubRepo=<owner>/researchpaper-agentic-rag
+  Then store the RoleArn output as the GitHub variable AWS_DEPLOY_ROLE_ARN. IAM and STS are free.
+  The role can only create IAM roles that carry the <AppName>-boundary permissions boundary
+  (created here), cannot modify itself, the boundary policy or any role's boundary, so a stolen
+  token cannot escalate to more than the app stack itself needs.
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    Description: owner/repo allowed to assume the role
+  AppName:
+    Type: String
+    Default: researchpaper-agentic-rag
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: false if the account already has the token.actions.githubusercontent.com provider
+
+Conditions:
+  CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  # Ceiling for every role the app stack (deploy/aws/template.yaml) creates: the deploy role may
+  # only create/modify roles that carry exactly this boundary, and the template sets it on both
+  # function roles (PermissionsBoundaryArn parameter). Effective permissions = role policy AND
+  # this boundary, so even a role policy written by a compromised workflow cannot exceed it.
+  AppPermissionsBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub ${AppName}-boundary
+      Description: Permissions boundary for the roles created by the app stack
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Logs
+            Effect: Allow
+            Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AppName}*
+          - Sid: AppTable
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+              - dynamodb:Query
+              - dynamodb:Scan
+              - dynamodb:BatchGetItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:ConditionCheckItem
+              - dynamodb:DescribeTable
+            Resource:
+              - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppName}-*
+              - !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppName}-*/index/*
+          - Sid: KillSwitch
+            Effect: Allow
+            Action: [lambda:PutFunctionConcurrency, lambda:GetFunctionConcurrency]
+            Resource: !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppName}
+
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AppName}-github-deploy
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                # main branch pushes/schedules, and the `production` environment (deploy + index jobs)
+                token.actions.githubusercontent.com:sub:
+                  - !Sub repo:${GitHubRepo}:ref:refs/heads/main
+                  - !Sub repo:${GitHubRepo}:environment:production
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CloudFormation
+                Effect: Allow
+                Action: cloudformation:*
+                Resource:
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AppName}/*
+                  - !Sub arn:aws:cloudformation:${AWS::Region}:aws:transform/Serverless-2016-10-31
+              - Sid: CloudFormationRead
+                Effect: Allow
+                Action: [cloudformation:ValidateTemplate, cloudformation:GetTemplateSummary, cloudformation:ListStacks]
+                Resource: "*"
+              - Sid: Lambda
+                Effect: Allow
+                Action: lambda:*
+                Resource:
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppName}*
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:layer:${AppName}*
+                  - !Sub arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:event-source-mapping:*
+              - Sid: LambdaPublicLayers
+                Effect: Allow
+                Action: lambda:GetLayerVersion
+                Resource: !Sub arn:aws:lambda:${AWS::Region}:753240598075:layer:*
+              - Sid: LambdaList
+                Effect: Allow
+                Action: [lambda:ListLayerVersions, lambda:ListLayers, lambda:GetAccountSettings]
+                Resource: "*"
+              # Roles of the app stack (CloudFormation names them ${AppName}-<LogicalId>-<suffix>).
+              # Creating a role or changing its policies requires the boundary above.
+              - Sid: RolesWithBoundaryOnly
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:PutRolePermissionsBoundary
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${AppName}-*
+                Condition:
+                  StringEquals:
+                    iam:PermissionsBoundary: !Ref AppPermissionsBoundary
+              - Sid: RolesOfTheStack
+                Effect: Allow
+                Action:
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:UpdateAssumeRolePolicy
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${AppName}-*
+              - Sid: PassRolesToLambdaOnly
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${AppName}-*
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+              # Explicit denies win over every allow above.
+              - Sid: DenyTouchingThisRole
+                Effect: Deny
+                Action: iam:*
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/${AppName}-github-deploy
+              - Sid: DenyBoundaryRemoval
+                Effect: Deny
+                Action: iam:DeleteRolePermissionsBoundary
+                Resource: "*"
+              - Sid: DenyOtherBoundaries
+                Effect: Deny
+                Action: iam:PutRolePermissionsBoundary
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    iam:PermissionsBoundary: !Ref AppPermissionsBoundary
+              - Sid: DenyBoundaryPolicyChanges
+                Effect: Deny
+                Action:
+                  - iam:CreatePolicyVersion
+                  - iam:DeletePolicy
+                  - iam:DeletePolicyVersion
+                  - iam:SetDefaultPolicyVersion
+                  - iam:TagPolicy
+                  - iam:UntagPolicy
+                Resource: !Ref AppPermissionsBoundary
+              - Sid: Data
+                Effect: Allow
+                Action: [dynamodb:*]
+                Resource: !Sub arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppName}-*
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:*]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AppName}*
+              - Sid: LogsDescribe
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+              - Sid: Sns
+                Effect: Allow
+                Action: [sns:*]
+                Resource: !Sub arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${AppName}-*
+              - Sid: CloudFrontAndBudgets
+                Effect: Allow
+                Action:
+                  - cloudfront:*
+                  - budgets:ViewBudget
+                  - budgets:ModifyBudget
+                  - budgets:CreateBudgetAction
+                  - budgets:TagResource
+                  - budgets:ListTagsForResource
+                  - acm:DescribeCertificate
+                  - acm:ListCertificates
+                Resource: "*"
+
+Outputs:
+  RoleArn:
+    Description: GitHub variable AWS_DEPLOY_ROLE_ARN
+    Value: !GetAtt DeployRole.Arn
+  PermissionsBoundaryArn:
+    Description: Passed to the app stack as PermissionsBoundaryArn (deploy/aws/deploy.sh derives it)
+    Value: !Ref AppPermissionsBoundary

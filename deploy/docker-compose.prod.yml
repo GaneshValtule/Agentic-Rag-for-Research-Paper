@@ -1,0 +1,147 @@
+# OPTIONAL, PAID / SELF-HOSTED PATH. The $0 deployment is serverless (deploy/aws, docs/deploy.md).
+# Production override for one Docker host with >= 4 GB RAM.
+#
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml pull api
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up -d --no-build
+#   (deploy/remote-deploy.sh does exactly this with APP_IMAGE=ghcr.io/<owner>/<repo>:<commit sha>)
+#
+# What runs on the instance: caddy, api, postgres, qdrant, searxng. Nothing else.
+# - The app image is built by CI and pulled from GHCR (APP_IMAGE); the instance never builds.
+# - The LLM is a remote Ollama (OLLAMA_URL_DOCKER in .env). The local `ollama` service stays in the
+#   base file's `local-llm` profile for the optional paid GPU setup (docs/deploy.md).
+# - GROBID and ingest-daily are in the `ingest` profile and are NOT meant to run on a 1-2 GB box:
+#   the corpus is ingested elsewhere and shipped as a snapshot, and new papers are added by the
+#   scheduled GitHub Actions workflow (.github/workflows/ingest-daily.yml) over an SSH tunnel.
+# - Caddy is the only public listener (80/443). Postgres and Qdrant are bound to 127.0.0.1 on the
+#   instance (for that SSH tunnel and for scripts/snapshot_*.sh), never to a public interface.
+# - Memory limits from measurements (docs/deploy.md): the API process peaked at ~2.1 GB answering a
+#   question, Qdrant ~370 MB, SearxNG ~120 MB, Postgres ~45 MB, Caddy ~20 MB. A 1-2 GB instance
+#   (t3.micro / t3.small) is too small. Override with the *_MEM env vars. Logs: 5 x 10 MB per
+#   container. Restart unless stopped.
+#
+# Needs Docker Compose >= 2.24.4 (!reset / !override tags).
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+# GROBID is not part of the production stack.
+x-grobid-optional: &grobid_optional
+  grobid: { condition: service_started, required: false }
+
+# Pulled from GHCR, never built here.
+x-image: &image
+  image: ${APP_IMAGE:-paperqa:latest}
+
+services:
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    mem_limit: ${CADDY_MEM:-64m}
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"   # HTTP/3
+    environment:
+      # Hostname (paperqa.example.com, <ip>.sslip.io) or ":80" for plain HTTP. See deploy/Caddyfile.
+      DOMAIN: ${DOMAIN:-:80}
+      # auto: Let's Encrypt/ZeroSSL. origin: Cloudflare origin certificate from CADDY_CERTS_DIR.
+      TLS_MODE: ${TLS_MODE:-auto}
+      # Operator pages (/dashboard/data, /trace/*, /feedback/export, /docs, /redoc, /openapi.json)
+      # fail closed: on = basic auth (Caddy refuses to start without ADMIN_PASSWORD_HASH),
+      # off = those paths answer 404. They are never public. See deploy/Caddyfile.
+      ADMIN_AUTH: ${ADMIN_AUTH:-on}
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${CADDY_CERTS_DIR:-./deploy/certs}:/certs:ro
+      - caddy_data:/data        # ACME certificates: keep, or rate limits bite on redeploys
+      - caddy_config:/config
+    depends_on:
+      api: { condition: service_started }
+    <<: *logging
+
+  api:
+    <<: [*image, *logging]
+    pull_policy: missing
+    restart: unless-stopped
+    mem_limit: ${API_MEM:-2560m}
+    ports: !reset []
+    environment:
+      # glibc keeps one malloc arena per thread; capping them saves ~100 MB in a threaded Python app.
+      MALLOC_ARENA_MAX: "2"
+    depends_on:
+      <<: *grobid_optional
+
+  postgres:
+    restart: unless-stopped
+    mem_limit: ${POSTGRES_MEM:-192m}
+    # Tuned for a ~1 GB machine; the corpus is ~100 MB of rows.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=48MB
+      - -c
+      - max_connections=20
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - effective_cache_size=192MB
+      - -c
+      - max_wal_size=256MB
+    ports: !override
+      - "127.0.0.1:${POSTGRES_LOCAL_PORT:-5432}:5432"
+    <<: *logging
+
+  qdrant:
+    restart: unless-stopped
+    mem_limit: ${QDRANT_MEM:-512m}
+    ports: !override
+      - "127.0.0.1:${QDRANT_LOCAL_PORT:-6333}:6333"
+    <<: *logging
+
+  searxng:
+    restart: unless-stopped
+    mem_limit: ${SEARXNG_MEM:-256m}
+    ports: !reset []
+    <<: *logging
+
+  # ---- not started on the free-tier instance ----
+  grobid:
+    profiles: ["ingest"]
+    ports: !reset []
+    <<: *logging
+
+  ingest-daily:
+    <<: [*image, *logging]
+    profiles: ["ingest"]
+
+  # Ingest runs off the instance (laptop or the scheduled workflow); with `--profile ingest` GROBID
+  # is still started for it.
+  ingest:
+    <<: [*image, *logging]
+    depends_on:
+      <<: *grobid_optional
+
+  eval:
+    <<: [*image, *logging]
+    depends_on:
+      <<: *grobid_optional
+
+  # Optional paid setup with a local LLM (COMPOSE_PROFILES=local-llm, usually with a GPU).
+  ollama:
+    ports: !reset []
+    <<: *logging
+
+  ollama-pull:
+    <<: *logging
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,0 +1,74 @@
+# Reverse proxy in front of the API (which also serves the chat page at /).
+# Environment comes from deploy/docker-compose.prod.yml (values from .env):
+#
+#   DOMAIN     paperqa.example.com  -> HTTPS for that hostname
+#              203-0-113-7.sslip.io -> HTTPS without owning a domain (sslip.io resolves to the IP in the name)
+#              :80                  -> plain HTTP on any address (e.g. behind Cloudflare "Flexible")
+#   TLS_MODE   auto    certificates from Let's Encrypt (ZeroSSL as fallback); ports 80+443 must be
+#                      reachable and DNS must point straight at the instance (Cloudflare: grey cloud)
+#              origin  Cloudflare origin certificate at /certs/origin.pem + /certs/origin-key.pem
+#                      (CADDY_CERTS_DIR on the host) for Cloudflare SSL mode "Full (strict)", orange cloud
+#   ADMIN_AUTH on | off - fail closed either way, the operator pages are never public:
+#              on   HTTP basic auth on the operator pages. Needs ADMIN_PASSWORD_HASH: with an
+#                   empty hash Caddy refuses to start (basic_auth rejects an empty password).
+#              off  the operator pages answer 404 (default in .env.example).
+#              Any other value: Caddy refuses to start (no such snippet).
+#   ADMIN_USER / ADMIN_PASSWORD_HASH  user (default admin) and bcrypt hash from
+#              `docker run --rm caddy:2.10.2-alpine caddy hash-password` (single-quote it in .env).
+#
+# Operator pages: /dashboard/data, /trace/*, /feedback/export, /docs, /redoc, /openapi.json.
+# Public: /, /dashboard (HTML shell only; its data comes from /dashboard/data), /static/*,
+# POST /ask, /papers, POST /feedback, /health, /metrics.
+{
+	# Nothing reconfigures Caddy at runtime; restart the container after editing this file.
+	admin off
+}
+
+(tls_auto) {
+}
+
+(tls_origin) {
+	tls /certs/origin.pem /certs/origin-key.pem
+}
+
+(admin_paths) {
+	@admin path /dashboard/data /dashboard/data/* /trace /trace/* /feedback/export /feedback/export/* /docs /docs/* /redoc /redoc/* /openapi.json
+}
+
+(admin_auth_off) {
+	import admin_paths
+	respond @admin 404
+}
+
+(admin_auth_on) {
+	import admin_paths
+	basic_auth @admin {
+		{$ADMIN_USER:admin} {$ADMIN_PASSWORD_HASH}
+	}
+}
+
+{$DOMAIN} {
+	import tls_{$TLS_MODE}
+	import admin_auth_{$ADMIN_AUTH}
+
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		-Server
+	}
+
+	reverse_proxy api:8000 {
+		# Stream the NDJSON answer progress as it arrives instead of buffering.
+		flush_interval -1
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

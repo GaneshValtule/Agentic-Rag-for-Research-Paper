@@ -1,0 +1,501 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  researchpaper-agentic-rag - serverless, inside the AWS Always Free limits: one Lambda (FastAPI via
+  Lambda Web Adapter, response streaming) behind CloudFront, one provisioned DynamoDB table, and a
+  budget kill switch. Deploy in us-east-1 (CloudFront certificates must live there). See docs/deploy.md.
+
+# Deployed without S3: this template is < 51,200 bytes and has no local artifacts, so
+# `aws cloudformation deploy --template-file` sends it inline. The function starts with the
+# placeholder InlineCode below; deploy/aws/deploy.sh then uploads the real code with
+# `aws lambda update-function-code --zip-file` (< 50 MB) and publishes the heavy dependencies
+# (onnxruntime + numpy) as a layer the same way. CloudFormation never touches the code again
+# because InlineCode does not change.
+
+Parameters:
+  AppName:
+    Type: String
+    Default: researchpaper-agentic-rag
+    AllowedPattern: "^[a-z][a-z0-9-]{2,40}$"
+    Description: Name used for the function, log groups and tags (also the stack name).
+  DomainName:
+    Type: String
+    Default: ""
+    Description: Custom hostname, e.g. researchpaper-agentic-rag.ganesh-valtule.in. Empty = only the *.cloudfront.net URL.
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: ACM certificate (us-east-1, status ISSUED) for DomainName. Both must be set to use the custom domain.
+  DepsLayerArn:
+    Type: String
+    Description: Layer version with onnxruntime + numpy, published by deploy/aws/deploy.sh.
+  WebAdapterLayerVersion:
+    Type: Number
+    Default: 30
+    Description: Version of the public AWS Lambda Web Adapter layer (awslabs/aws-lambda-web-adapter).
+  OllamaUrl:
+    Type: String
+    NoEcho: true
+    Description: Your Ollama server URL. Kept out of the repository; passed from the OLLAMA_URL GitHub secret.
+  OriginVerifySecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Random string CloudFront sends as X-Origin-Verify; the app rejects requests without it.
+  AdminToken:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Bearer token for /trace/*, /dashboard/data, /feedback/export, /docs, /redoc, /openapi.json.
+  SmallModel:
+    Type: String
+    Default: gemma4:latest
+  StrongModel:
+    Type: String
+    Default: gemma4:latest
+  IndexUrl:
+    Type: String
+    Description: Public URL of index-bundle.tar.gz (a GitHub Release asset).
+  IndexVersion:
+    Type: String
+    Description: Release tag of the bundle, e.g. index-20261201. Changing it rolls the function config, so the next cold start loads the new bundle.
+  IndexSha256:
+    Type: String
+    Default: ""
+    Description: sha256 of the bundle archive (verified after download). Empty = skip the archive check.
+  DailyQuestionQuota:
+    Type: Number
+    Default: 60
+    MinValue: 0
+    MaxValue: 1000
+    Description: >-
+      Questions per UTC day across all users; 0 = paused (every /ask answers 429). There is no
+      "unlimited". Sized for the WORST case (every question running the full 118 s at 1.5 GB):
+      60 x 31 x 118 s x 1.5 GB = ~329k GB-s of the 400k free per month (docs/deploy.md).
+  FeedbackTtlDays:
+    Type: Number
+    Default: 180
+    MinValue: 1
+    MaxValue: 3650
+    Description: Days a feedback item is kept (DynamoDB TTL on expires_at deletes it afterwards).
+  MemorySize:
+    Type: Number
+    Default: 1536
+    AllowedValues: [1024, 1536, 2048, 3008]
+    Description: >-
+      Lambda memory (MB). Measured peak RSS ~1.11 GB answering one question with the onnxruntime CPU
+      arena off. Raising it needs a lower DailyQuestionQuota (docs/deploy.md). Free tier = 400,000 GB-s/month.
+  ReservedConcurrency:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    Description: >-
+      Max concurrent executions. 0 = no reservation (needed when the account concurrency quota is 10,
+      because Lambda keeps 10 unreserved). The kill switch sets it to 0 executions either way.
+  TableReadCapacity:
+    Type: Number
+    Default: 10
+    MaxValue: 25
+    Description: Provisioned RCU (the Always Free tier covers 25 per account and region in total).
+  TableWriteCapacity:
+    Type: Number
+    Default: 10
+    MaxValue: 25
+    Description: Provisioned WCU (25 free in total).
+  BudgetAlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email for budget / kill-switch alerts (confirm the SNS subscription mail).
+  LogRetentionDays:
+    Type: Number
+    Default: 1
+    AllowedValues: [1, 3, 5, 7]
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ""
+    Description: >-
+      Permissions boundary for the roles this stack creates (the <AppName>-boundary policy from
+      deploy/aws/github-oidc.yaml; the GitHub deploy role can only create roles that carry it).
+      Empty = no boundary (deploys by an administrator without the -github stack).
+
+Conditions:
+  HasCustomDomain: !And
+    - !Not [!Equals [!Ref DomainName, ""]]
+    - !Not [!Equals [!Ref CertificateArn, ""]]
+  HasReservation: !Not [!Equals [!Ref ReservedConcurrency, 0]]
+  HasEmail: !Not [!Equals [!Ref BudgetAlertEmail, ""]]
+  HasBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, ""]]
+
+Globals:
+  Function:
+    # Applied to the execution role SAM generates for every function below.
+    PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+
+Resources:
+  # ------------------------------------------------------------------ app
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AppName}
+      RetentionInDays: !Ref LogRetentionDays
+
+  AppFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Ref AppName
+      Description: FastAPI app (paperqa.serverless.lambda_app) behind the Lambda Web Adapter
+      Runtime: python3.12
+      Architectures: [arm64]
+      # run.sh starts uvicorn; the Web Adapter (/opt/bootstrap) proxies invocations to it.
+      Handler: run.sh
+      InlineCode: |
+        # Placeholder replaced by deploy/aws/deploy.sh (aws lambda update-function-code).
+        def handler(event, context):
+            return {"statusCode": 503, "body": "deploying"}
+      MemorySize: !Ref MemorySize
+      Timeout: 120
+      EphemeralStorage:
+        Size: 512
+      ReservedConcurrentExecutions: !If [HasReservation, !Ref ReservedConcurrency, !Ref AWS::NoValue]
+      Layers:
+        - !Sub arn:aws:lambda:${AWS::Region}:753240598075:layer:LambdaAdapterLayerArm64:${WebAdapterLayerVersion}
+        - !Ref DepsLayerArn
+      LoggingConfig:
+        LogGroup: !Ref AppLogGroup
+        LogFormat: Text
+      # Since October 2025 new public function URLs need BOTH lambda:InvokeFunctionUrl and
+      # lambda:InvokeFunction (https://docs.aws.amazon.com/lambda/latest/dg/urls-auth.html). SAM
+      # generates both for AuthType NONE: AppFunctionUrlPublicPermissions (InvokeFunctionUrl,
+      # FunctionUrlAuthType NONE) and AppFunctionURLInvokeAllowPublicAccess (InvokeFunction,
+      # InvokedViaFunctionUrl true), so no explicit AWS::Lambda::Permission is added here.
+      FunctionUrlConfig:
+        AuthType: NONE
+        InvokeMode: RESPONSE_STREAM
+      Environment:
+        Variables:
+          AWS_LAMBDA_EXEC_WRAPPER: /opt/bootstrap
+          AWS_LWA_INVOKE_MODE: response_stream
+          AWS_LWA_PORT: "8080"
+          AWS_LWA_READINESS_CHECK_PATH: /health
+          SERVING_BACKEND: serverless
+          INDEX_URL: !Ref IndexUrl
+          INDEX_VERSION: !Ref IndexVersion
+          INDEX_SHA256: !Ref IndexSha256
+          BUNDLE_CACHE_DIR: /tmp/paperqa-bundle
+          DATA_DIR: /tmp/paperqa
+          HF_HOME: /tmp/hf
+          OLLAMA_URL: !Ref OllamaUrl
+          SMALL_MODEL: !Ref SmallModel
+          STRONG_MODEL: !Ref StrongModel
+          LLM_TIMEOUT_S: "90"
+          RERANK_MODEL: Xenova/ms-marco-MiniLM-L-6-v2
+          RERANK_CANDIDATES: "15"
+          DAILY_QUESTION_QUOTA: !Ref DailyQuestionQuota
+          FEEDBACK_TTL_DAYS: !Ref FeedbackTtlDays
+          ORIGIN_VERIFY_SECRET: !Ref OriginVerifySecret
+          ADMIN_TOKEN: !Ref AdminToken
+          DDB_TABLE: !Ref Table
+          MALLOC_ARENA_MAX: "2"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Table
+      Tags:
+        app: !Ref AppName
+
+  # One table for traces, feedback, answer cache and the daily quota counter (pk/sk design).
+  # PROVISIONED + STANDARD class: the only DynamoDB mode covered by the Always Free tier.
+  # Fixed name: the table is retained when the stack is deleted, so re-creating the stack fails
+  # loudly ("already exists") instead of silently adding a second 10 RCU/WCU table (docs/deploy.md).
+  Table:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub ${AppName}-data
+      BillingMode: PROVISIONED
+      TableClass: STANDARD
+      ProvisionedThroughput:
+        ReadCapacityUnits: !Ref TableReadCapacity
+        WriteCapacityUnits: !Ref TableWriteCapacity
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      Tags:
+        - { Key: app, Value: !Ref AppName }
+
+  # ------------------------------------------------------------------ CloudFront
+  # Edge caching keeps page loads off the function (every Lambda request counts against the free
+  # 1M requests / 400k GB-s and competes with /ask for the single reserved execution). The policies
+  # only honour the origin: MinTTL 0 and DefaultTTL 0, so a response is cached only for the
+  # Cache-Control max-age the app sends (public, max-age=300 on GET/HEAD 200 of /, /dashboard,
+  # /favicon.ico, /static/*; max-age=30 on /health) and never when it sends no-store (all errors).
+  StaticCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub ${AppName}-static
+        Comment: Origin-controlled cache (max-age 300) for /, /dashboard, /favicon.ico, /static/*
+        DefaultTTL: 0
+        MaxTTL: 3600
+        MinTTL: 0
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          HeadersConfig: { HeaderBehavior: none }
+          CookiesConfig: { CookieBehavior: none }
+          QueryStringsConfig: { QueryStringBehavior: none }
+
+  HealthCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub ${AppName}-health
+        Comment: Origin-controlled cache (max-age 30, capped at 30) for /health
+        DefaultTTL: 0
+        MaxTTL: 30
+        MinTTL: 0
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          HeadersConfig: { HeaderBehavior: none }
+          CookiesConfig: { CookieBehavior: none }
+          QueryStringsConfig: { QueryStringBehavior: none }
+
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub ${AppName}-security-headers
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 63072000
+            IncludeSubdomains: false
+            Preload: false
+            Override: true
+          ContentTypeOptions: { Override: true }
+          FrameOptions: { FrameOption: DENY, Override: true }
+          ReferrerPolicy: { ReferrerPolicy: strict-origin-when-cross-origin, Override: true }
+        RemoveHeadersConfig:
+          Items:
+            - { Header: Server }
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Ref AppName
+        Enabled: true
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Aliases: !If [HasCustomDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasCustomDomain
+          - AcmCertificateArn: !Ref CertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: lambda
+            # https://<id>.lambda-url.<region>.on.aws/  ->  <id>.lambda-url.<region>.on.aws
+            DomainName: !Select [2, !Split ["/", !GetAtt AppFunctionUrl.FunctionUrl]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              # Max without a quota increase. Applies between packets too, so /ask must emit an
+              # NDJSON line (heartbeat) at least every ~15 s while it waits on the LLM.
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 5
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Ref OriginVerifySecret
+        DefaultCacheBehavior:
+          TargetOriginId: lambda
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          # Compression would buffer the streamed NDJSON.
+          Compress: false
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad           # Managed-CachingDisabled
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac   # Managed-AllViewerExceptHostHeader
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+        # Cacheable at the edge: /static/*, the chat page (/), the dashboard HTML shell (/dashboard is
+        # an exact path, /dashboard/data does not match it), /favicon.ico and /health. Everything else
+        # (POST /ask, /feedback, /papers, /dashboard/data, /trace/*, ...) falls through to the
+        # default behavior: Managed-CachingDisabled, all methods, AllViewerExceptHostHeader.
+        CacheBehaviors:
+          - PathPattern: /static/*
+            TargetOriginId: lambda
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref StaticCachePolicy
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          - PathPattern: /
+            TargetOriginId: lambda
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref StaticCachePolicy
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          - PathPattern: /dashboard
+            TargetOriginId: lambda
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref StaticCachePolicy
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          - PathPattern: /favicon.ico
+            TargetOriginId: lambda
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref StaticCachePolicy
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          - PathPattern: /health
+            TargetOriginId: lambda
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: !Ref HealthCachePolicy
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+      Tags:
+        - { Key: app, Value: !Ref AppName }
+
+  # ------------------------------------------------------------------ kill switch
+  # Budget (gross cost, credits excluded) > $0.01 actual or forecast, or > $0.50 actual -> SNS ->
+  # KillSwitchFunction, which sets the app's reserved concurrency to 0: every request then gets a
+  # throttle error and no more Lambda time is billed. AWS Budgets sends an ACTUAL alert only once
+  # per threshold per budget period (month), hence the second threshold for a re-enable within the
+  # same month. Undo: aws lambda delete-function-concurrency --function-name <AppName> (or
+  # put-function-concurrency back to 1). deploy.sh / set-index.sh refuse to run while it is 0
+  # unless ALLOW_KILLED=1, and re-apply it if it fired while they were updating the stack.
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: !Sub ${AppName} cost alert
+
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowBudgets
+            Effect: Allow
+            Principal: { Service: budgets.amazonaws.com }
+            Action: SNS:Publish
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref BudgetAlertEmail
+
+  KillSwitchLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AppName}-kill-switch
+      RetentionInDays: !Ref LogRetentionDays
+
+  KillSwitchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${AppName}-kill-switch
+      Description: Sets the app function's reserved concurrency to 0 when the budget alert fires
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 30
+      LoggingConfig:
+        LogGroup: !Ref KillSwitchLogGroup
+      Environment:
+        Variables:
+          APP_FUNCTION: !Ref AppFunction
+      InlineCode: |
+        import json, os
+        import boto3
+
+        def handler(event, context):
+            fn = os.environ["APP_FUNCTION"]
+            for rec in event.get("Records", []):
+                print("budget alert:", rec.get("Sns", {}).get("Subject"), rec.get("Sns", {}).get("Message", "")[:500])
+            boto3.client("lambda").put_function_concurrency(FunctionName=fn, ReservedConcurrentExecutions=0)
+            print(json.dumps({"kill_switch": "engaged", "function": fn, "reserved_concurrency": 0}))
+            return {"ok": True}
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: lambda:PutFunctionConcurrency
+              Resource: !GetAtt AppFunction.Arn
+      Events:
+        BudgetAlert:
+          Type: SNS
+          Properties:
+            Topic: !Ref AlertTopic
+
+  # Budgets are global; created here so one stack owns all guardrails. A cost budget without
+  # actions is free (AWS Budgets pricing: monitoring and notifications are free of charge).
+  CostBudget:
+    Type: AWS::Budgets::Budget
+    DependsOn: AlertTopicPolicy
+    Properties:
+      Budget:
+        BudgetName: !Sub ${AppName}-zero-spend
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: 0.01, Unit: USD }
+        CostTypes:
+          # Gross usage: with credits included, a Free plan account would always show $0.
+          IncludeCredit: false
+          IncludeRefund: false
+          IncludeDiscount: false
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref AlertTopic }
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref AlertTopic }
+        # Fires again if spend keeps growing after the $0.01 alert was already sent this month.
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 0.5, ThresholdType: ABSOLUTE_VALUE }
+          Subscribers:
+            - { SubscriptionType: SNS, Address: !Ref AlertTopic }
+
+Outputs:
+  PublicUrl:
+    Value: !If [HasCustomDomain, !Sub "https://${DomainName}", !Sub "https://${Distribution.DomainName}"]
+  CloudFrontDomain:
+    Description: Target of the GoDaddy CNAME record
+    Value: !GetAtt Distribution.DomainName
+  DistributionId:
+    Value: !Ref Distribution
+  FunctionName:
+    Value: !Ref AppFunction
+  TableName:
+    Value: !Ref Table
+  AlertTopicArn:
+    Value: !Ref AlertTopic
