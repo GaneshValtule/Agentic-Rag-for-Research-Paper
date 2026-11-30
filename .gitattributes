@@ -1,0 +1,5 @@
+# Scripts, configs and code run on Linux (CI, Lambda, containers): always LF.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.gz binary
