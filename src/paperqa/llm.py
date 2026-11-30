@@ -19,6 +19,9 @@ from paperqa.config import get_settings
 
 Tier = Literal["small", "strong"]
 _THINK = re.compile(r"<think>.*?</think>", re.S)  # reasoning models (e.g. qwen3, deepseek-r1)
+# A busy shared server stalls or drops connections now and then; a retry usually succeeds.
+_RETRY_STATUS = {429, 500, 502, 503, 504}
+_BACKOFF_S = (5.0, 15.0)
 
 
 class LLMError(RuntimeError):
@@ -63,18 +66,28 @@ def complete(
         body["think"] = False
     url = s.ollama_url.rstrip("/") + "/api/chat"
     t0 = time.perf_counter()
-    try:
-        resp = httpx.post(url, json=body, timeout=s.llm_timeout_s)
-        if resp.status_code == 400 and "think" in body and "think" in resp.text.lower():
-            body.pop("think")  # older Ollama or a model that rejects the flag
+    attempts = 1 + max(0, s.llm_retries)
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(_BACKOFF_S[min(attempt - 1, len(_BACKOFF_S) - 1)])
+        try:
             resp = httpx.post(url, json=body, timeout=s.llm_timeout_s)
-    except httpx.TimeoutException:
-        raise LLMError(f"LLM call timed out after {s.llm_timeout_s:.0f}s") from None
-    except httpx.HTTPError as e:
-        raise LLMError(f"LLM server unreachable ({type(e).__name__})") from None
-    if resp.status_code >= 400:
-        # Never surface the server URL: httpx's message includes it, and errors reach users/traces.
-        raise LLMError(f"LLM server returned HTTP {resp.status_code}")
+            if resp.status_code == 400 and "think" in body and "think" in resp.text.lower():
+                body.pop("think")  # older Ollama or a model that rejects the flag
+                resp = httpx.post(url, json=body, timeout=s.llm_timeout_s)
+        except httpx.TimeoutException:
+            err = LLMError(f"LLM call timed out after {s.llm_timeout_s:.0f}s")
+        except httpx.HTTPError as e:
+            err = LLMError(f"LLM server unreachable ({type(e).__name__})")
+        else:
+            if resp.status_code < 400:
+                break
+            # Never surface the server URL: httpx's message includes it, and errors reach users/traces.
+            err = LLMError(f"LLM server returned HTTP {resp.status_code}")
+            if resp.status_code not in _RETRY_STATUS:
+                raise err
+        if attempt == attempts - 1:
+            raise err from None
     latency = time.perf_counter() - t0
     out = resp.json()
     text = _THINK.sub("", out["message"]["content"]).strip()

@@ -9,12 +9,12 @@ Live demo: <https://researchpaper-agentic-rag.ganesh-valtule.in> (once deployed 
 
 | | |
 |---|---|
-| Corpus | 399 arXiv papers on LLM fine-tuning, 24,146 structure-aware chunks (4,292 tables, 1,770 equation chunks, 2,619 figure captions) |
+| Corpus | 399 arXiv papers on LLM fine-tuning, 24,146 structure-aware chunks (4,292 table chunks, 1,770 equation chunks, 2,619 figure captions as detected by GROBID) |
 | LLM | One open-weight model (`gemma4`, 8B) on an Ollama server, no paid API |
 | Retrieval | BM25 + BGE embeddings fused with RRF, metadata filters, cross-encoder rerank, neighbour-chunk expansion |
 | Agent | LangGraph: route → retrieve → grade → (rewrite → retrieve) → (web) → write → check, ≤ 8 model calls |
 | Production | AWS always-free serverless: Lambda + CloudFront + DynamoDB, guarded by a quota and a budget kill switch |
-| Evaluation | 100 hand-checked questions, four system versions compared (results below) |
+| Evaluation | 100 test questions, four versions: correctness 0.41 (plain RAG) → 0.54 (full agent), uncovered-question handling 0.85 → 0.95, faithfulness 0.91 → 0.99 |
 
 ## How the agent answers
 
@@ -148,10 +148,22 @@ python -m paperqa.eval.parse_review sample --n 20   # writes results/parse_revie
 python -m paperqa.eval.parse_review report
 ```
 
+Hand review of 20 randomly sampled papers against their PDFs (strict rule: a table is intact only
+with its caption and all rows/columns, no fused rows; an equation only if no operator, accent or
+bracket that changes its meaning was lost):
+
 | Element | In PDFs | Intact after parsing | Rate |
 |---|---|---|---|
-| Tables | _todo_ | _todo_ | _todo_ |
-| Equations | _todo_ | _todo_ | _todo_ |
+| Tables | 201 | 70 | 35% |
+| Equations | 153 | 91 | 59% (55-65% given reviewer variance on dropped brackets) |
+
+Main failure modes, all from GROBID's PDF extraction: appendix and last-page tables dropped
+entirely; caption-only or header-only tables; a caption attached to the next table's cells; rows
+fused into one line; figures and code boxes detected as tables. For equations: Σ/∏/√ dropped,
+hats and tildes lost (which can make an equation circular), and appendix equations missing. The
+automatic `tables_with_cells` count is not a usable quality proxy: it gives 147 for these 20
+papers against 70 actually intact. Parsing LaTeX sources from arXiv instead of PDFs is the
+obvious next step.
 
 ## Retrieval
 
@@ -171,11 +183,16 @@ with the chunk before and after it from the same section.
 python -m paperqa.eval.retrieval    # recall@5 and MRR@10 for all three modes
 ```
 
-| Retrieval | Recall@5 | MRR@10 |
-|---|---|---|
-| Embedding only | _todo_ | _todo_ |
-| Hybrid | _todo_ | _todo_ |
-| Hybrid + rerank | _todo_ | _todo_ |
+70 test questions with gold passages (the 30 metadata and uncovered questions have none):
+
+| Retrieval | Recall@5 | MRR@10 | s / query |
+|---|---|---|---|
+| Embedding only | 0.671 | 0.516 | 0.03 |
+| Hybrid | 0.771 | 0.622 | 0.02 |
+| Hybrid + rerank | **0.929** | **0.774** | 17.8 (CPU, `bge-reranker-base` over 30) |
+
+BM25 adds 10 points of recall over embeddings alone (exact method and dataset names); the
+cross-encoder adds 16 more, at the cost of nearly all of the retrieval time.
 
 ## Evaluation
 
@@ -200,21 +217,54 @@ python -m paperqa.eval.answers --agreement results/handcheck_<tag>.csv   # judge
 python -m paperqa.eval.answers --system plain --subset 20 --baseline results/summary_<tag>.json  # CI gate
 ```
 
-| Version | Correctness | Faithfulness | Citation acc. | Abstention acc. | p50 / p95 s | Cost / question |
-|---|---|---|---|---|---|---|
-| Plain RAG | _todo_ | _todo_ | _todo_ | _todo_ | _todo_ | _todo_ |
-| + hybrid + rerank | _todo_ | _todo_ | _todo_ | _todo_ | _todo_ | _todo_ |
-| Agent, no check | _todo_ | _todo_ | _todo_ | _todo_ | _todo_ | _todo_ |
-| Full agent | _todo_ | _todo_ | _todo_ | _todo_ | _todo_ | _todo_ |
+All 100 questions, `gemma4:latest` (8B) for every model call including the judge, run on
+2026-11-30/12-01. Correctness is over the 80 answerable questions; abstention accuracy over the 20
+uncovered ones (abstaining or answering from the web both count as correct).
+
+| Version | Correctness | Faithfulness | Citation acc. | Abstention acc. | False abstention | Routing | p50 / p95 s | Cost / question |
+|---|---|---|---|---|---|---|---|---|
+| Plain RAG | 0.41 | 0.91 | 0.94 | 0.85 | 10% | - | 2 / 4 | $0 |
+| + hybrid + rerank | 0.54 | 0.94 | 0.96 | 0.70 | 9% | - | 19 / 45 | $0 |
+| Agent, no check | **0.55** | 0.98 | **0.99** | **0.95** | 19% | 0.89 | 65 / 144 | $0 |
+| Full agent | 0.54 | **0.99** | **0.99** | **0.95** | 19% | 0.89 | 57 / 123 | $0 |
+
+Correctness by question type:
+
+| Version | Single fact (35) | Comparison (20) | Table / equation (15) | Metadata (10) |
+|---|---|---|---|---|
+| Plain RAG | 0.63 | 0.05 | 0.67 | 0.00 |
+| + hybrid + rerank | **0.83** | 0.20 | **0.67** | 0.00 |
+| Agent, no check | 0.69 | **0.30** | 0.60 | **0.50** |
+| Full agent | 0.69 | 0.25 | 0.60 | **0.50** |
+
+What the numbers say:
+
+- **Better search is the biggest single gain** (0.41 → 0.54), mostly on single-paper facts.
+- **The agent wins where plain RAG cannot work at all**: metadata questions (0 → 0.50, via the SQL
+  path), comparisons (0.20 → 0.30, via sub-questions) and uncovered questions (0.70 → 0.95,
+  abstaining or using the web instead of answering from unrelated passages).
+- **It loses on easy questions by abstaining too often**: 15 of 80 answerable questions (19%) end
+  in "not enough evidence", 14 of them because the grader rejected the passages twice and the web
+  search found nothing. Plain hybrid RAG, with the same search, answered 12 of those 15 correctly,
+  so the grader is too strict; that costs single-fact correctness 0.83 → 0.69.
+- **The answer check buys faithfulness, not correctness**: 0.98 → 0.99 supported claims, with
+  correctness unchanged within one question (0.55 vs 0.54).
+- **Cost** is $0 in API fees (self-hosted open model); set `COMPUTE_COST_PER_HOUR` to price the
+  machine time. Latency is dominated by CPU reranking and by up to 8 sequential calls to an 8B model.
+- The judge is the same 8B model; agreement with a human on 30 sampled verdicts
+  (`results/handcheck_*.csv`) is not measured yet, so read differences under ~5 points as noise.
 
 ## Known weaknesses
 
-- One 8B model does routing, grading, writing and checking; routing of multi-part questions is not
-  fully deterministic even at temperature 0.
+- The passage grader is too strict: the agent abstains on 19% of answerable questions, which plain
+  hybrid RAG answers correctly most of the time. Next fix: let the writer try when the reranker's
+  top passage scores high, even if the grader fails it.
+- One 8B model does routing, grading, writing, checking and judging; routing is 89% accurate and
+  not fully deterministic even at temperature 0, and the judge is not yet validated by hand.
 - The check confirms a claim is supported by its cited text, not that the source itself is right:
   a typo in a web page is repeated faithfully.
-- Table cells come from GROBID: 782 of 4,292 tables (18%) were extracted as caption only, with no
-  cells, so values in those tables can't be retrieved (hand review of 20 papers pending).
+- PDF parsing is the weakest stage: only 35% of tables and 59% of equations survive intact
+  (hand review, see Parse quality), so table and equation questions are capped by extraction.
 - Lambda serves one question at a time (free-tier cost cap), so a second visitor waits or gets
   "busy"; answers take ~30-60 s, mostly CPU reranking.
 - The prompt-injection filter for web text is pattern-based.

@@ -14,6 +14,7 @@ SECRET_URL = "https://llm.internal-example.test"
 def private_llm(monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "ollama_url", SECRET_URL)
+    monkeypatch.setattr(llm, "_BACKOFF_S", (0.0,))  # retries run, without the waits
     return s
 
 

@@ -172,7 +172,7 @@ def write_handcheck(rows: list[dict], path: Path, n: int = 30, seed: int = 0) ->
         w = csv.writer(fh)
         w.writerow(["id", "question", "expected", "answer", "judge_correct", "judge_reason", "your_verdict"])
         for r in sample:
-            w.writerow([r["id"], r["question"], r["expected"], r["answer"], r["correct"], r["judge_reason"], ""])
+            w.writerow([r["id"], r["question"], r["expected"], r["answer"], r["correct"], r.get("judge_reason", ""), ""])
 
 
 def agreement(path: Path) -> float:
@@ -193,6 +193,7 @@ def main() -> None:
     ap.add_argument("--baseline", help="summary JSON to compare against; exit 1 on regression")
     ap.add_argument("--margin", type=float, default=0.05)
     ap.add_argument("--agreement", help="filled hand-check CSV; print judge agreement and exit")
+    ap.add_argument("--retry-errors", help="answers_*.jsonl of an earlier run of --system: re-run only its errored questions")
     args = ap.parse_args()
 
     if args.agreement:
@@ -203,21 +204,39 @@ def main() -> None:
     if args.subset:
         qs = qs[: args.subset]
     run = _system(args.system)
-    rows = []
-    for i, q in enumerate(qs, 1):
+
+    def answer(q: Question) -> dict:
         try:
-            rows.append(score(q, run(q.question)))
+            return score(q, run(q.question))
         except Exception as e:  # a failed question is a wrong answer, not a crashed eval
-            rows.append({"id": q.id, "type": q.type, "question": q.question, "expected": q.expected_answer,
-                         "answer": f"ERROR: {e}", "abstained": False, "path": [], "latency_s": 0.0,
-                         "cost_usd": 0.0, "judge_cost_usd": 0.0,
-                         **({"abstain_ok": False} if q.type == "uncovered" else {"correct": False})})
-        print(f"[{i}/{len(qs)}] {q.id} {rows[-1].get('correct', rows[-1].get('abstain_ok'))}", file=sys.stderr)
+            return {"id": q.id, "type": q.type, "question": q.question, "expected": q.expected_answer,
+                    "answer": f"ERROR: {e}", "abstained": False, "path": [], "latency_s": 0.0,
+                    "cost_usd": 0.0, "judge_cost_usd": 0.0,
+                    **({"abstain_ok": False} if q.type == "uncovered" else {"correct": False})}
+
+    if args.retry_errors:
+        # Re-run only the questions that errored (LLM timeouts, dropped connections) in an
+        # earlier run of the same system; every other row is kept as it was.
+        by_id = {q.id: q for q in qs}
+        rows = [json.loads(line) for line in Path(args.retry_errors).read_text(encoding="utf-8").splitlines() if line]
+        todo = [i for i, r in enumerate(rows) if str(r.get("answer", "")).startswith("ERROR:")]
+        for n, i in enumerate(todo, 1):
+            rows[i] = answer(by_id[rows[i]["id"]])
+            print(f"[retry {n}/{len(todo)}] {rows[i]['id']} {rows[i].get('correct', rows[i].get('abstain_ok'))}",
+                  file=sys.stderr)
+    else:
+        rows = []
+        for i, q in enumerate(qs, 1):
+            rows.append(answer(q))
+            print(f"[{i}/{len(qs)}] {q.id} {rows[-1].get('correct', rows[-1].get('abstain_ok'))}",
+                  file=sys.stderr, flush=True)
+    n_err = sum(str(r.get("answer", "")).startswith("ERROR:") for r in rows)
 
     summary = summarize(rows)
     s = get_settings()
     summary["system"] = args.system
     summary["models"] = {"small": s.small_model, "strong": s.strong_model}  # for the open-model comparison
+    summary["errors"] = n_err  # questions that failed on the LLM server; scored as wrong
     out = Path(args.out)
     out.mkdir(exist_ok=True)
     tag = f"{args.system}{'_sub' + str(args.subset) if args.subset else ''}_{time.strftime('%Y%m%d-%H%M%S')}"

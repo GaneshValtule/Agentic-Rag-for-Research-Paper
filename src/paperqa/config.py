@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     ollama_num_ctx: int = 12288
     ollama_think: bool = False  # let reasoning models think (slower); off for routing/grading speed
     llm_timeout_s: float = 300.0
+    # Extra attempts after a timeout, dropped connection or 429/5xx (0 where a request deadline
+    # leaves no room to retry, e.g. the Lambda deployment).
+    llm_retries: int = 2
     # Self-hosted cost = machine time used x hourly instance price (0 = not tracked)
     compute_cost_per_hour: float = 0.0
 

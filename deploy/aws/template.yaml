@@ -188,6 +188,7 @@ Resources:
           SMALL_MODEL: !Ref SmallModel
           STRONG_MODEL: !Ref StrongModel
           LLM_TIMEOUT_S: "90"
+          LLM_RETRIES: "0"  # the 112 s request deadline leaves no room for a retry
           RERANK_MODEL: Xenova/ms-marco-MiniLM-L-6-v2
           RERANK_CANDIDATES: "15"
           DAILY_QUESTION_QUOTA: !Ref DailyQuestionQuota
