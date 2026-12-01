@@ -252,6 +252,14 @@ def test_metadata_query_semantics(meta):
     assert M.count_papers(Q(limit=1), conn) == 3
     # injection attempts are just values
     assert M.query_papers(Q(keywords=["' OR 1=1 --"]), conn) == []
+    # day-level date ranges (inclusive); an invalid date is ignored, never put into SQL
+    assert [r["arxiv_id"] for r in M.query_papers(Q(date_from="2024-01-01", date_to="2025-01-10"), conn)] ==         ["2501.00003", "2401.00001"]
+    assert [r["arxiv_id"] for r in M.query_papers(Q(date_to="2023-12-31"), conn)] == ["2305.14314"]
+    assert M.count_papers(Q(date_from="2025-01-11"), conn) == 0
+    assert M.count_papers(Q(date_from="2024-13-45' OR 1=1 --"), conn) == 3
+    counts = M.date_counts(Q(), conn=conn)
+    assert len(counts) == 3 and all(c["n"] == 1 for c in counts)
+    assert M.date_counts(Q(date_from="2025-01-01"), conn=conn) == [{"date": "2025-01-10", "n": 1}]
 
 
 def test_search_papers_matches_api_store(meta):

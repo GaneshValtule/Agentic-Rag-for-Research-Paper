@@ -43,8 +43,9 @@ def config_key(config: AgentConfig) -> str:
     """Cache key: answers are only reused for the same agent settings and models."""
     d = {k: v for k, v in asdict(config).items() if k != "use_cache"}
     # Bumped when answers for the same settings change shape, so stale cached answers are not served
-    # (2: which/how-many/list metadata answers are built from the rows; passages are fenced).
-    d["answer_format"] = 2
+    # (2: which/how-many/list metadata answers are built from the rows; passages are fenced;
+    #  3: the writer sees the top passages, not only the graded ones; date filters and date counts).
+    d["answer_format"] = 3
     try:
         s = N._settings()
         d["models"] = [s.small_model, s.strong_model]

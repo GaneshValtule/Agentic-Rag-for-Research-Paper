@@ -234,6 +234,15 @@ def test_metadata_live_queries():
     assert metadata.count_papers(metadata.MetadataQuery(authors=["'; DROP TABLE papers; --"])) == 0
     assert metadata.count_papers(metadata.MetadataQuery(year_from=2100)) == 0
 
+    day = top["published"][:10]
+    on_day = metadata.query_papers(metadata.MetadataQuery(date_from=day, date_to=day, limit=100))
+    assert top["arxiv_id"] in {r["arxiv_id"] for r in on_day} and all(r["published"] == day for r in on_day)
+    counts = metadata.date_counts(metadata.MetadataQuery(), top=3)
+    assert counts and counts[0]["n"] >= counts[-1]["n"]
+    assert metadata.count_papers(metadata.MetadataQuery(date_from=counts[0]["date"], date_to=counts[0]["date"]))         == counts[0]["n"]
+    # an invalid date is ignored, never put into SQL
+    assert metadata.count_papers(metadata.MetadataQuery(date_from="2024-13-45'; DROP TABLE papers")) == everything
+
 
 # --------------------------------------------------------------------------- answer cache
 

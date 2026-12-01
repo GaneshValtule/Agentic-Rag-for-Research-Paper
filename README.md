@@ -14,7 +14,7 @@ Live demo: <https://researchpaper-agentic-rag.ganesh-valtule.in> (once deployed 
 | Retrieval | BM25 + BGE embeddings fused with RRF, metadata filters, cross-encoder rerank, neighbour-chunk expansion |
 | Agent | LangGraph: route → retrieve → grade → (rewrite → retrieve) → (web) → write → check, ≤ 8 model calls |
 | Production | AWS always-free serverless: Lambda + CloudFront + DynamoDB, guarded by a quota and a budget kill switch |
-| Evaluation | 100 test questions, four versions: correctness 0.41 (plain RAG) → 0.54 (full agent), uncovered-question handling 0.85 → 0.95, faithfulness 0.91 → 0.99 |
+| Evaluation | 100 test questions, four versions: correctness 0.50 (plain RAG) → 0.65 (hybrid + rerank) → 0.83 (full agent), uncovered-question handling 0.85 → 0.95, faithfulness 0.91 → 1.00 |
 
 ## How the agent answers
 
@@ -219,48 +219,74 @@ python -m paperqa.eval.answers --system plain --subset 20 --baseline results/sum
 
 All 100 questions, `gemma4:latest` (8B) for every model call including the judge, run on
 2026-11-30/12-01. Correctness is over the 80 answerable questions; abstention accuracy over the 20
-uncovered ones (abstaining or answering from the web both count as correct).
+uncovered ones (abstaining or answering from the web both count as correct). An abstention on an
+answerable question always counts as wrong.
 
 | Version | Correctness | Faithfulness | Citation acc. | Abstention acc. | False abstention | Routing | p50 / p95 s | Cost / question |
 |---|---|---|---|---|---|---|---|---|
-| Plain RAG | 0.41 | 0.91 | 0.94 | 0.85 | 10% | - | 2 / 4 | $0 |
-| + hybrid + rerank | 0.54 | 0.94 | 0.96 | 0.70 | 9% | - | 19 / 45 | $0 |
-| Agent, no check | **0.55** | 0.98 | **0.99** | **0.95** | 19% | 0.89 | 65 / 144 | $0 |
-| Full agent | 0.54 | **0.99** | **0.99** | **0.95** | 19% | 0.89 | 57 / 123 | $0 |
+| Plain RAG | 0.50 | 0.91 | 0.94 | 0.85 | 10% | - | 2 / 4 | $0 |
+| + hybrid + rerank | 0.65 | 0.94 | 0.96 | 0.70 | 9% | - | 19 / 45 | $0 |
+| Agent, no check | **0.83** | 0.98 | 0.97 | **0.95** | **0%** | 0.89 | 20 / 45 | $0 |
+| Full agent | **0.83** | **1.00** | **0.98** | **0.95** | **0%** | 0.90 | 18 / 100 | $0 |
 
 Correctness by question type:
 
 | Version | Single fact (35) | Comparison (20) | Table / equation (15) | Metadata (10) |
 |---|---|---|---|---|
-| Plain RAG | 0.63 | 0.05 | 0.67 | 0.00 |
-| + hybrid + rerank | **0.83** | 0.20 | **0.67** | 0.00 |
-| Agent, no check | 0.69 | **0.30** | 0.60 | **0.50** |
-| Full agent | 0.69 | 0.25 | 0.60 | **0.50** |
+| Plain RAG | 0.74 | 0.10 | 0.80 | 0.00 |
+| + hybrid + rerank | **0.94** | 0.35 | 0.80 | 0.00 |
+| Agent, no check | 0.89 | **0.60** | **0.87** | **1.00** |
+| Full agent | 0.89 | **0.60** | **0.87** | **1.00** |
+
+Two things changed between the first full run and these numbers, measured separately:
+
+| Agent version (judge) | Agent, no check | Full agent | False abstention |
+|---|---|---|---|
+| First agent, judge v1 ("states the same facts as the expected answer") | 0.46 | 0.45 | 19% |
+| First agent, judge v2 (same answers, re-scored) | 0.68 | 0.64 | 19% |
+| Fixed agent, judge v2 | **0.83** | **0.83** | **0%** |
+
+- **Judge v2** lists the items the question asks for and checks each one; the verdict is computed
+  from those checks. Judge v1 marked answers wrong for leaving out context only the expected answer
+  contained (e.g. a correct "rank 32, alpha 16" failed for not naming the target layers). It agrees
+  with a manual re-check of all 14 disputed verdicts. All four versions above are
+  scored with v2 (`"judge": 2` in each summary).
+- **Scoring fix**: the judge sometimes passed an abstention, because abstention messages say what
+  was found. An abstention on an answerable question is now wrong without asking the judge; this
+  lowered the first agent's scores by 8-9 points (already applied in all rows above).
+- **Agent fixes**: 14 of the 15 false abstentions came from the grader accepting exactly one
+  passage when two were required. One relevant passage is now enough, and the writer also sees the
+  rest of the top-ranked passages after the graded ones. Metadata questions with date ranges
+  ("between March 3 and March 17, 2026") and per-date counts ("which day had the most papers")
+  now go to SQL instead of failing (0.70 → 1.00).
 
 What the numbers say:
 
-- **Better search is the biggest single gain** (0.41 → 0.54), mostly on single-paper facts.
-- **The agent wins where plain RAG cannot work at all**: metadata questions (0 → 0.50, via the SQL
-  path), comparisons (0.20 → 0.30, via sub-questions) and uncovered questions (0.70 → 0.95,
-  abstaining or using the web instead of answering from unrelated passages).
-- **It loses on easy questions by abstaining too often**: 15 of 80 answerable questions (19%) end
-  in "not enough evidence", 14 of them because the grader rejected the passages twice and the web
-  search found nothing. Plain hybrid RAG, with the same search, answered 12 of those 15 correctly,
-  so the grader is too strict; that costs single-fact correctness 0.83 → 0.69.
-- **The answer check buys faithfulness, not correctness**: 0.98 → 0.99 supported claims, with
-  correctness unchanged within one question (0.55 vs 0.54).
+- **Better search is the biggest gain for plain RAG** (0.50 → 0.65), mostly on single-paper facts.
+- **The agent adds 18 points on top** (0.65 → 0.83), where plain RAG cannot work at all:
+  metadata questions (0 → 1.00, via the SQL path), comparisons (0.35 → 0.60, via sub-questions)
+  and uncovered questions (0.70 → 0.95, abstaining or using the web instead of answering from
+  unrelated passages). It no longer abstains on answerable questions.
+- **Plain hybrid RAG is still slightly better on single facts** (0.94 vs 0.89, two questions).
+- **The answer check buys faithfulness, not correctness**: 0.98 → 1.00 supported claims, same
+  correctness. It is also the slowest step on long answers (p95 45 s → 100 s).
+- **Comparisons are the weakest answerable type.** Compared with the first agent, the no-check
+  version lost three: one near-identical answer flipped verdict (judge noise), one answer gives the
+  qualitative finding but not the numbers asked for, and one misses a value that is in a cited
+  passage (more passages in the writer's context).
 - **Cost** is $0 in API fees (self-hosted open model); set `COMPUTE_COST_PER_HOUR` to price the
-  machine time. Latency is dominated by CPU reranking and by up to 8 sequential calls to an 8B model.
-- The judge is the same 8B model; agreement with a human on 30 sampled verdicts
-  (`results/handcheck_*.csv`) is not measured yet, so read differences under ~5 points as noise.
+  machine time. Latency is dominated by CPU reranking and by sequential calls to an 8B model.
+- The judge is the same 8B model, and agreement with a human on 30 random verdicts
+  (`results/handcheck_*.csv`) is not measured yet. With 20 comparison and 10 metadata questions,
+  one question is 5 or 10 points; read small differences as noise.
 
 ## Known weaknesses
 
-- The passage grader is too strict: the agent abstains on 19% of answerable questions, which plain
-  hybrid RAG answers correctly most of the time. Next fix: let the writer try when the reranker's
-  top passage scores high, even if the grader fails it.
-- One 8B model does routing, grading, writing, checking and judging; routing is 89% accurate and
-  not fully deterministic even at temperature 0, and the judge is not yet validated by hand.
+- Cross-paper comparisons: 0.60. The 8B writer sometimes answers one paper precisely and the other
+  vaguely, or misses a number that is in its context.
+- One 8B model does routing, grading, writing, checking and judging; routing is 89-90% accurate and
+  not fully deterministic even at temperature 0, and the judge is not yet validated on a random
+  sample by hand.
 - The check confirms a claim is supported by its cited text, not that the source itself is right:
   a typo in a web page is repeated faithfully.
 - PDF parsing is the weakest stage: only 35% of tables and 59% of equations survive intact

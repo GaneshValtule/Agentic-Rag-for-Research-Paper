@@ -41,9 +41,20 @@ Expected answer: {expected}
 
 System answer: {answer}
 
-Does the system answer state the same facts as the expected answer? Extra correct detail is fine;
-missing the key fact or contradicting it is not. Reply as JSON:
-{{"correct": true or false, "reason": "one sentence"}}"""
+Grade the system answer in two steps.
+1. List the pieces of information the QUESTION's wording asks for (usually 1-3). Only what the
+   question requests: the expected answer often adds context nobody asked for (extra settings,
+   schedules, layer names, explanations) - do NOT list that.
+2. For each piece, is it in the system answer and does it agree with the expected answer (same value,
+   name or meaning; other wording, order and format are fine)? Saying the information is not
+   available does not count as giving it.
+Reply as JSON:
+{{"asked": [{{"item": "...", "given_correctly": true or false}}], "reason": "one sentence"}}"""
+
+# Recorded in every summary; bump when the judging prompt changes (scores are only comparable within one).
+# v1: "states the same facts as the expected answer" (counted omitted context the question did not ask for)
+# v2: judged against what the question asks
+JUDGE_VERSION = 2
 
 SUPPORT_PROMPT = """Answer to check:
 {answer}
@@ -88,9 +99,22 @@ def _system(name: str) -> Callable[[str], dict]:
 def judge_correct(q: Question, answer: str) -> tuple[dict, float]:
     res = llm.complete(
         CORRECTNESS_PROMPT.format(question=q.question, expected=q.expected_answer, answer=answer),
-        system=JUDGE_SYSTEM, tier="strong", max_tokens=300, json_mode=True,
+        system=JUDGE_SYSTEM, tier="strong", max_tokens=400, json_mode=True,
     )
-    return llm.parse_json(res.text), res.cost_usd
+    return verdict_from(llm.parse_json(res.text)), res.cost_usd
+
+
+def verdict_from(data) -> dict:
+    """correct = every piece of information the question asks for is given correctly. Decided from
+    the per-item checks, not a single yes/no: the small judge otherwise marks answers wrong for
+    leaving out context that only the expected answer contains."""
+    if not isinstance(data, dict):
+        return {"correct": False, "reason": "unparseable judge reply"}
+    items = [i for i in data.get("asked") or [] if isinstance(i, dict)]
+    if not items:  # older reply shape
+        return {"correct": bool(data.get("correct")), "reason": str(data.get("reason", ""))}
+    ok = all(i.get("given_correctly") is True or str(i.get("given_correctly")).lower() == "true" for i in items)
+    return {"correct": ok, "reason": str(data.get("reason", "")), "asked": items}
 
 
 def judge_support(resp: dict) -> tuple[dict, float]:
@@ -119,18 +143,21 @@ def score(q: Question, resp: dict) -> dict:
         used_web = any(c.get("source") == "web" for c in resp["citations"])
         row["abstain_ok"] = resp["abstained"] or used_web
         return row
+    if resp["abstained"]:
+        # An abstention on an answerable question is wrong by definition. Not left to the judge:
+        # abstention messages say what was found, and the judge reads that as a partial answer.
+        row["correct"], row["judge_reason"] = False, "abstained"
+        return row
     verdict, c1 = judge_correct(q, resp["answer"])
     row["correct"] = bool(verdict.get("correct"))
     row["judge_reason"] = verdict.get("reason", "")
-    if not resp["abstained"]:
-        support, c2 = judge_support(resp)
-        claims = support.get("claims", [])
-        cites = [c for cl in claims for c in cl.get("citations", [])]
-        row["faithfulness"] = (sum(bool(cl.get("supported")) for cl in claims) / len(claims)) if claims else 0.0
-        row["citation_accuracy"] = (sum(bool(c.get("supports")) for c in cites) / len(cites)) if cites else 0.0
-        row["claims"] = claims
-        c1 += c2
-    row["judge_cost_usd"] = c1
+    support, c2 = judge_support(resp)
+    claims = support.get("claims", [])
+    cites = [c for cl in claims for c in cl.get("citations", [])]
+    row["faithfulness"] = (sum(bool(cl.get("supported")) for cl in claims) / len(claims)) if claims else 0.0
+    row["citation_accuracy"] = (sum(bool(c.get("supports")) for c in cites) / len(cites)) if cites else 0.0
+    row["claims"] = claims
+    row["judge_cost_usd"] = c1 + c2
     return row
 
 
@@ -139,6 +166,9 @@ def _mean(xs: list) -> float | None:
 
 
 def summarize(rows: list[dict]) -> dict:
+    for r in rows:  # also fixes rows scored before abstentions were ruled out in score()
+        if "correct" in r and r.get("abstained"):
+            r["correct"] = False
     lat = sorted(r["latency_s"] for r in rows)
     covered = [r for r in rows if "correct" in r]
     out = {
@@ -194,6 +224,7 @@ def main() -> None:
     ap.add_argument("--margin", type=float, default=0.05)
     ap.add_argument("--agreement", help="filled hand-check CSV; print judge agreement and exit")
     ap.add_argument("--retry-errors", help="answers_*.jsonl of an earlier run of --system: re-run only its errored questions")
+    ap.add_argument("--rejudge", help="answers_*.jsonl of an earlier run of --system: re-score correctness only")
     args = ap.parse_args()
 
     if args.agreement:
@@ -203,7 +234,7 @@ def main() -> None:
     qs = load(args.testset)
     if args.subset:
         qs = qs[: args.subset]
-    run = _system(args.system)
+    run = None if args.rejudge else _system(args.system)
 
     def answer(q: Question) -> dict:
         try:
@@ -214,7 +245,20 @@ def main() -> None:
                     "cost_usd": 0.0, "judge_cost_usd": 0.0,
                     **({"abstain_ok": False} if q.type == "uncovered" else {"correct": False})}
 
-    if args.retry_errors:
+    if args.rejudge:
+        # Same answers, current correctness judge: separates a judge change from a system change.
+        by_id = {q.id: q for q in qs}
+        rows = [json.loads(line) for line in Path(args.rejudge).read_text(encoding="utf-8").splitlines() if line]
+        for n, r in enumerate(rows, 1):
+            if "correct" in r and r.get("abstained"):
+                r["correct"], r["judge_reason"] = False, "abstained"
+            elif "correct" in r and not str(r.get("answer", "")).startswith("ERROR:"):
+                verdict, cost = judge_correct(by_id[r["id"]], r["answer"])
+                r["correct"], r["judge_reason"] = bool(verdict.get("correct")), verdict.get("reason", "")
+                r["judge_cost_usd"] = r.get("judge_cost_usd", 0.0) + cost
+            print(f"[rejudge {n}/{len(rows)}] {r['id']} {r.get('correct', r.get('abstain_ok'))}",
+                  file=sys.stderr, flush=True)
+    elif args.retry_errors:
         # Re-run only the questions that errored (LLM timeouts, dropped connections) in an
         # earlier run of the same system; every other row is kept as it was.
         by_id = {q.id: q for q in qs}
@@ -239,7 +283,9 @@ def main() -> None:
     summary["errors"] = n_err  # questions that failed on the LLM server; scored as wrong
     out = Path(args.out)
     out.mkdir(exist_ok=True)
-    tag = f"{args.system}{'_sub' + str(args.subset) if args.subset else ''}_{time.strftime('%Y%m%d-%H%M%S')}"
+    summary["judge"] = JUDGE_VERSION
+    variant = ("_sub" + str(args.subset) if args.subset else "") + ("_rejudged" if args.rejudge else "")
+    tag = f"{args.system}{variant}_{time.strftime('%Y%m%d-%H%M%S')}"
     (out / f"answers_{tag}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
     (out / f"summary_{tag}.json").write_text(json.dumps(summary, indent=2))
     if not args.subset:

@@ -9,6 +9,8 @@ trace input/output).
 
 from __future__ import annotations
 
+import calendar
+import datetime
 import importlib
 import logging
 import re
@@ -28,7 +30,9 @@ log = logging.getLogger(__name__)
 ROUTES = ("papers", "metadata", "multi_part", "out_of_scope")
 MAX_SUB_QUESTIONS = 3
 EVIDENCE_CHAR_BUDGET = 24_000  # passages given to the writer (~6k tokens, well inside num_ctx)
-GRADE_CHARS = 1_200  # per passage when grading (the chunk only, no neighbours)
+# Per passage when grading (the chunk only, no neighbours). Chunks are 300-500 tokens (~1,500-2,500
+# characters): cutting them shorter hides the answer when it sits in the second half.
+GRADE_CHARS = 2_400
 N_CLOSEST = 3
 # Paper records shown to the writer: listing more makes the strong model write for minutes.
 META_LIMIT = 10
@@ -200,6 +204,48 @@ def _years(question: str) -> tuple[int | None, int | None]:
     return None, None
 
 
+_MONTHS = {m: i for i, m in enumerate(
+    ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+_MON = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+        r"|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)")
+_DAY = r"(\d{1,2})(?:st|nd|rd|th)?"
+_YEAR = r"((?:19|20)\d\d)"
+
+
+def _iso_day(y: int, m: int, d: int) -> str | None:
+    try:
+        return datetime.date(y, m, d).isoformat()
+    except ValueError:
+        return None
+
+
+def _dates(question: str) -> tuple[str | None, str | None]:
+    """Deterministic day-level range from the wording, as inclusive ISO dates: "in October 2026",
+    "between November 1 and November 7, 2026", "on 2026-11-12", "from 2026-11-01 to 2026-11-07"."""
+    q = question.lower()
+    iso = [_iso_day(int(y), int(m), int(d)) for y, m, d in re.findall(r"\b((?:19|20)\d\d)-(\d\d)-(\d\d)\b", q)]
+    iso = sorted(d for d in iso if d)
+    if iso:
+        return iso[0], iso[-1]
+    m = re.search(rf"\b{_MON}\s+{_DAY}\s*(?:-|–|to|and|through|until)\s*(?:{_MON}\s+)?{_DAY},?\s+{_YEAR}", q)
+    if m:
+        m1, d1, m2, d2, y = m.groups()
+        a = _iso_day(int(y), _MONTHS[m1[:3]], int(d1))
+        b = _iso_day(int(y), _MONTHS[(m2 or m1)[:3]], int(d2))
+        if a and b:
+            return min(a, b), max(a, b)
+    m = re.search(rf"\b{_MON}\s+{_DAY},?\s+{_YEAR}", q)
+    if m:
+        d = _iso_day(int(m.group(3)), _MONTHS[m.group(1)[:3]], int(m.group(2)))
+        if d:
+            return d, d
+    m = re.search(rf"\b{_MON}\s+(?:of\s+)?{_YEAR}", q)
+    if m:
+        y, mo = int(m.group(2)), _MONTHS[m.group(1)[:3]]
+        return _iso_day(y, mo, 1), _iso_day(y, mo, calendar.monthrange(y, mo)[1])
+    return None, None
+
+
 def _clean_filters(raw: dict, question: str) -> dict:
     """Keep only filters the question actually names (small models invent them)."""
     ql = question.lower()
@@ -226,12 +272,17 @@ def _clean_filters(raw: dict, question: str) -> dict:
         words = [w for w in re.findall(r"[\w\-]+", k.lower()) if w not in _STOP and not w.isdigit()]
         if words and all(w in ql for w in words) and k.lower() not in kws:
             kws.append(k)
+    out = {"year_from": y_from, "year_to": y_to, "authors": authors, "categories": cats, "keywords": kws[:4]}
+    d_from, d_to = _dates(question)
+    if d_from or d_to:
+        out.update(date_from=d_from, date_to=d_to)
+        # month names and day numbers are dates, not topic keywords ("published in October")
+        out["keywords"] = [k for k in out["keywords"] if not re.fullmatch(rf"{_MON}|\d+", k.lower())]
     # "...with X in the title" / "titles containing X": search titles only. Decided from the wording,
     # not the model, so a small model cannot silently widen it to abstracts.
     if re.search(r"\btitles?\b", ql):
-        return {"year_from": y_from, "year_to": y_to, "authors": authors, "categories": cats,
-                "keywords": [], "title_keywords": kws[:4]}
-    return {"year_from": y_from, "year_to": y_to, "authors": authors, "categories": cats, "keywords": kws[:4]}
+        out["title_keywords"], out["keywords"] = out["keywords"], []
+    return out
 
 
 def route(state: AgentState, ctx: Ctx, calls: Calls) -> dict:
@@ -357,6 +408,12 @@ def grade(state: AgentState, ctx: Ctx, calls: Calls) -> dict:
                 covered.add(part)
                 rescued.append(i)
     kept = [c for i, c in enumerate(ps, 1) if grades[i - 1] or i in rescued]
+    if ok:
+        # The writer sees the graded passages first, then the rest of the top-ranked ones: the small
+        # grader misses relevant passages more often than it admits irrelevant ones, and the writer
+        # (and the check step) only use what actually answers the question.
+        rest = [c for i, c in enumerate(ps, 1) if not grades[i - 1] and i not in rescued]
+        kept += rest[: max(0, ctx.config.k - len(kept))]
     return {"grades": grades, "graded_ok": ok, "passages": kept,
             "missing": missing or ("" if ok else "passages that directly answer the question"),
             "_path": [f"grade:{'pass' if ok else 'fail'}"],
@@ -494,9 +551,48 @@ def list_answer(rows: list[dict], total: int) -> str:
     return "\n".join(lines)
 
 
+# "On which date were the most papers published?" -> counts per publication date.
+_DATE_STATS_Q = re.compile(
+    r"\b(?:most|fewest|least|busiest)\b.*\b(?:dates?|days?)\b|\b(?:dates?|days?)\b.*\b(?:most|fewest|least)\b",
+    re.I)
+
+
+def is_date_stats_question(question: str) -> bool:
+    return bool(_DATE_STATS_Q.search(question))
+
+
+def date_stats_answer(counts: list[dict], rows: list[dict], fewest: bool) -> str:
+    """A lead-in naming the date(s) with the most (or fewest) papers and the count, then the papers
+    from those dates in the cited line format of `list_answer`."""
+    best = min(c["n"] for c in counts) if fewest else max(c["n"] for c in counts)
+    days = sorted(c["date"] for c in counts if c["n"] == best)
+    when = days[0] if len(days) == 1 else ", ".join(days[:-1]) + " and " + days[-1]
+    shown = f" (the newest {len(rows)} are listed)" if len(rows) < best * len(days) else ""
+    head = (f"The {'fewest' if fewest else 'most'} papers were published on {when}, with {best} "
+            f"paper{'s' if best != 1 else ''}{' each' if len(days) > 1 else ''}{shown}:")
+    lines = [head]
+    for i, r in enumerate(rows, 1):
+        lines.append(f"- {_one_line(r.get('title'))} (published {str(r.get('published') or '')[:10]}) [{i}]")
+    return "\n".join(lines)
+
+
+def _date_stats(mod, mq, question: str) -> tuple[str | None, list[dict]]:
+    fewest = bool(re.search(r"\b(?:fewest|least)\b", question, re.I))
+    counts = mod.date_counts(mq, top=10, fewest=fewest)
+    if not counts:
+        return None, []
+    best = min(c["n"] for c in counts) if fewest else max(c["n"] for c in counts)
+    rows: list[dict] = []
+    for d in sorted((c["date"] for c in counts if c["n"] == best), reverse=True):
+        day = mod.MetadataQuery(**{**mq.__dict__, "date_from": d, "date_to": d, "limit": META_LIST_LIMIT})
+        rows += mod.query_papers(day) or []
+    rows = rows[:META_LIST_LIMIT]
+    return date_stats_answer(counts, rows, fewest), rows
+
+
 def metadata(state: AgentState, ctx: Ctx, calls: Calls) -> dict:
     f = state.get("filters") or {}
-    err, rows = None, []
+    err, rows, stats_answer = None, [], None
     listing = is_list_question(state["question"])
     try:
         mod = _tool("metadata")
@@ -506,10 +602,14 @@ def metadata(state: AgentState, ctx: Ctx, calls: Calls) -> dict:
                                limit=META_LIST_LIMIT if listing else META_LIMIT)
         if f.get("title_keywords"):
             mq.title_keywords = list(f["title_keywords"])
-        rows = mod.query_papers(mq) or []
+        mq.date_from, mq.date_to = f.get("date_from"), f.get("date_to")
+        if is_date_stats_question(state["question"]) and hasattr(mod, "date_counts"):
+            stats_answer, rows = _date_stats(mod, mq, state["question"])
+        if stats_answer is None:
+            rows = mod.query_papers(mq) or []
         limit = getattr(mq, "limit", 20)
         total = len(rows)
-        if len(rows) >= limit and hasattr(mod, "count_papers"):
+        if stats_answer is None and len(rows) >= limit and hasattr(mod, "count_papers"):
             total = mod.count_papers(mq)
     except Exception as e:
         err, limit, total = safe_error(e), 20, len(rows)
@@ -527,7 +627,10 @@ def metadata(state: AgentState, ctx: Ctx, calls: Calls) -> dict:
         note = f"(The paper-list search matched {len(ev)} papers in total; all are shown.)"
     io["output"]["total"] = total
     out = {"passages": ev, "candidates": ev, "missing": note, "_path": ["metadata"], "_io": io}
-    if listing:
+    if stats_answer is not None:
+        out["meta_answer"] = stats_answer
+        io["output"]["date_stats"] = True
+    elif listing:
         out["meta_answer"] = list_answer(rows, total)
         io["output"]["list_answer"] = True
     return out

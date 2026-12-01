@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import date
 
 from paperqa.serverless.bundle import get_bundle
 
@@ -34,6 +35,8 @@ def _metadata_query_cls():
             categories: list[str] = field(default_factory=list)
             keywords: list[str] = field(default_factory=list)
             title_keywords: list[str] = field(default_factory=list)
+            date_from: str | None = None
+            date_to: str | None = None
             limit: int = 20
     return MetadataQuery
 
@@ -63,6 +66,13 @@ def _date(y: int) -> str:
     return f"{y:04d}-01-01"
 
 
+def _iso(d) -> str | None:
+    try:
+        return date.fromisoformat(str(d)[:10]).isoformat() if d else None
+    except ValueError:
+        return None
+
+
 def _where(q) -> tuple[str, list]:
     clauses = ["1 = 1"]
     params: list = []
@@ -73,6 +83,13 @@ def _where(q) -> tuple[str, list]:
     if year_to is not None:
         clauses.append("published < ?")
         params.append(_date(year_to + 1))
+    d_from, d_to = _iso(getattr(q, "date_from", None)), _iso(getattr(q, "date_to", None))
+    if d_from is not None:
+        clauses.append("substr(published, 1, 10) >= ?")
+        params.append(d_from)
+    if d_to is not None:
+        clauses.append("substr(published, 1, 10) <= ?")
+        params.append(d_to)
     authors = _terms(q.authors)
     if authors:
         clauses.append(
@@ -132,6 +149,15 @@ def query_papers(q, conn: sqlite3.Connection | None = None) -> list[dict]:
 def count_papers(q, conn: sqlite3.Connection | None = None) -> int:
     where, params = _where(q)
     return int(_conn(conn).execute(f"SELECT count(*) AS n FROM papers WHERE {where}", params).fetchone()["n"])
+
+
+def date_counts(q, top: int = 10, fewest: bool = False, conn: sqlite3.Connection | None = None) -> list[dict]:
+    """Publication dates with the most (or fewest) matching papers (as paperqa.tools.metadata)."""
+    where, params = _where(q)
+    rows = _conn(conn).execute(
+        f"SELECT substr(published, 1, 10) AS d, count(*) AS n FROM papers WHERE {where} "
+        "GROUP BY d ORDER BY n " + ("ASC" if fewest else "DESC") + ", d DESC LIMIT ?", [*params, _limit(top)]).fetchall()
+    return [{"date": r["d"], "n": int(r["n"])} for r in rows]
 
 
 def search_papers(q: str | None = None, year: int | None = None, author: str | None = None,

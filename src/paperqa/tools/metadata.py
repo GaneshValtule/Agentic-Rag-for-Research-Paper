@@ -14,6 +14,7 @@ never "the query failed".
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 
 from paperqa import db
 
@@ -30,6 +31,8 @@ class MetadataQuery:
     categories: list[str] = field(default_factory=list)  # any of them, exact arXiv category (e.g. cs.CL)
     keywords: list[str] = field(default_factory=list)    # all of them, in title or abstract
     title_keywords: list[str] = field(default_factory=list)  # all of them, in the title only
+    date_from: str | None = None  # ISO date, inclusive ("published in October 2026")
+    date_to: str | None = None    # ISO date, inclusive
     limit: int = 20
 
 
@@ -55,6 +58,14 @@ def _year(y) -> int | None:
     return min(max(y, 1), 9998)
 
 
+def _iso(d) -> date | None:
+    """A valid ISO date or None (anything else is ignored, never put into SQL)."""
+    try:
+        return date.fromisoformat(str(d)[:10]) if d else None
+    except ValueError:
+        return None
+
+
 def _where(q: MetadataQuery) -> tuple[str, list]:
     clauses = ["status = 'indexed'"]
     params: list = []
@@ -65,6 +76,13 @@ def _where(q: MetadataQuery) -> tuple[str, list]:
     if year_to is not None:
         clauses.append("published < make_date(%s::int + 1, 1, 1)")
         params.append(year_to)
+    d_from, d_to = _iso(getattr(q, "date_from", None)), _iso(getattr(q, "date_to", None))
+    if d_from is not None:
+        clauses.append("published >= %s")
+        params.append(d_from)
+    if d_to is not None:
+        clauses.append("published <= %s")
+        params.append(d_to)
     authors = _terms(q.authors)
     if authors:
         clauses.append("EXISTS (SELECT 1 FROM unnest(authors) AS a WHERE a ILIKE ANY(%s))")
@@ -119,3 +137,13 @@ def count_papers(q: MetadataQuery) -> int:
     with db.connect() as conn:
         row = conn.execute(f"SELECT count(*) AS n FROM papers WHERE {where}", params).fetchone()
     return int(row["n"])
+
+
+def date_counts(q: MetadataQuery, top: int = 10, fewest: bool = False) -> list[dict]:
+    """Publication dates with the most (or fewest) matching papers: [{"date": ISO, "n": count}]."""
+    where, params = _where(q)
+    sql = (f"SELECT published AS d, count(*) AS n FROM papers WHERE {where} "
+           "GROUP BY published ORDER BY n " + ("ASC" if fewest else "DESC") + ", published DESC LIMIT %s")
+    with db.connect() as conn:
+        rows = conn.execute(sql, [*params, _limit(top)]).fetchall()
+    return [{"date": r["d"].isoformat(), "n": int(r["n"])} for r in rows]

@@ -85,7 +85,8 @@ class AgentConfig:
     max_retries: int = 1
     max_web_searches: int = 1
     max_llm_calls: int = 8
-    min_relevant_passages: int = 2
+    # One passage that answers the question is enough: single facts and table rows live in one chunk.
+    min_relevant_passages: int = 1
     k: int = 5
     retrieval_mode: str = "hybrid_rerank"
     check_answer: bool = True  # False = "agent without the answer check" eval variant

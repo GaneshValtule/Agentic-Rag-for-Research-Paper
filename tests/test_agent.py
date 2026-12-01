@@ -14,7 +14,7 @@ from paperqa.agent import claims as cl
 from paperqa.agent import nodes as N
 from paperqa.agent import prompts as P
 from paperqa.agent import run
-from paperqa.contracts import AgentConfig
+from paperqa.contracts import AgentConfig, Citation
 from paperqa.retrieval.search import Passage
 
 STEP_OF = {P.ROUTE_SYSTEM: "route", P.GRADE_SYSTEM: "grade", P.REWRITE_SYSTEM: "rewrite",
@@ -181,7 +181,8 @@ def test_grade_fail_then_rewrite_then_pass(env, monkeypatch):
         write="A [1]. B [2]. C [3].",
         check=J(claims=[{"id": i, "supported": True} for i in (1, 2, 3)]),
     ))
-    r = run("What learning-rate schedule does LoRA use?", CFG)
+    # two relevant passages required here, so one relevant passage fails the first grade
+    r = run("What learning-rate schedule does LoRA use?", AgentConfig(use_cache=False, min_relevant_passages=2))
 
     assert r.path == ["route:papers", "retrieve", "grade:fail", "rewrite", "retrieve", "grade:pass",
                       "write", "check:pass", "return"]
@@ -619,7 +620,9 @@ def test_multi_part_keeps_top_passage_of_an_ungraded_part(env, monkeypatch):
     r = run("What is vSFT, and how many epochs?", CFG)
     assert next(s for s in r.steps if s.name == "grade").output["rescued"] == [1]
     write_prompt = next(p for s, _, p in fake.calls if s == "write")
-    assert write_prompt.count("<passage id=") == 3 and "passage 1 text" in write_prompt
+    # graded + rescued passages first, then the rest of the top-ranked ones (up to k)
+    assert write_prompt.count("<passage id=") == 4 and "passage 1 text" in write_prompt
+    assert write_prompt.index("passage 4 text") < write_prompt.index("passage 2 text")
     assert [c.chunk_id for c in r.citations] == ["c1", "c3"]
 
 
@@ -645,3 +648,49 @@ def test_latex_in_answers_becomes_plain_text():
     assert cl.normalize(r"The learning rate is $2 \times 10^{-5}$ for $3$ epochs. [1]") == \
         "The learning rate is 2 x 10^-5 for 3 epochs [1]."
     assert "LaTeX" in P.WRITE_SYSTEM and "{" not in P.WRITE_SYSTEM.split("LaTeX")[-1].split("\n")[0].replace("10^{-5}", "")
+
+
+def test_one_relevant_passage_is_enough_and_writer_sees_the_top_passages(env, monkeypatch):
+    # Single facts and table rows live in one chunk: one relevant passage passes the grade, and the
+    # writer still gets the other top-ranked passages after it (the grader misses relevant ones).
+    fake = env.use_llm(monkeypatch, FakeLLM(
+        route=ROUTE_PAPERS, grade=J(relevant=[2], missing=""),
+        write="LoRA uses rank 8 [1].", check=J(claims=[{"id": 1, "supported": True}]),
+    ))
+    r = run("What rank does LoRA use?", CFG)
+    assert r.path == ["route:papers", "retrieve", "grade:pass", "write", "check:pass", "return"]
+    write_prompt = next(p for s, _, p in fake.calls if s == "write")
+    assert write_prompt.index("passage 2 text") < write_prompt.index("passage 1 text")
+
+
+@pytest.mark.parametrize("q,expected", [
+    ("How many papers were published between November 1 and November 7, 2026 (inclusive)?",
+     ("2026-11-01", "2026-11-07")),
+    ("How many papers were published in October 2026?", ("2026-10-01", "2026-10-31")),
+    ("Papers published in Feb 2024?", ("2024-02-01", "2024-02-29")),
+    ("Papers from 2026-11-03 to 2026-11-01", ("2026-11-01", "2026-11-03")),
+    ("Which papers came out on Nov 12th, 2026?", ("2026-11-12", "2026-11-12")),
+    ("Which 2025 papers use DPO?", (None, None)),
+    ("Papers on 2026-02-30?", (None, None)),  # invalid date is ignored
+])
+def test_dates_from_question_wording(q, expected):
+    assert N._dates(q) == expected
+
+
+def test_month_names_are_not_keywords():
+    f = N._clean_filters({"keywords": ["October", "DPO"]}, "Which DPO papers were published in October 2026?")
+    assert f["keywords"] == ["DPO"] and (f["date_from"], f["date_to"]) == ("2026-10-01", "2026-10-31")
+
+
+def test_date_stats_answer_lists_ties_and_passes_row_check():
+    q = "On which publication date(s) were the most papers published, and how many?"
+    assert N.is_date_stats_question(q) and not N.is_date_stats_question("Which papers use LoRA?")
+    counts = [{"date": "2026-11-24", "n": 2}, {"date": "2026-11-12", "n": 2}, {"date": "2026-10-27", "n": 1}]
+    rows = [{"title": f"Paper {i}", "published": d} for i, d in
+            enumerate(["2026-11-24", "2026-11-24", "2026-11-12", "2026-11-12"], 1)]
+    text = N.date_stats_answer(counts, rows, fewest=False)
+    assert text.splitlines()[0] == "The most papers were published on 2026-11-12 and 2026-11-24, with 2 papers each:"
+    ev = [Citation(n=0, source="metadata", text="", title=r["title"]) for r in rows]
+    claims = cl.split_claims(text)
+    out = N._check_rows(ev, claims, [c for c in claims if c.cites])
+    assert out["answer"] == text  # the lead-in survives the check
