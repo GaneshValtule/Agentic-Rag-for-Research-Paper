@@ -7,7 +7,7 @@ path, because the two paths use different models:
 | File | Used when | Model |
 |---|---|---|
 | `ci/baseline.remote.json` | the `OLLAMA_URL` secret is set (normal case) | `CI_MODEL` variable, default `gemma4:latest` on your Ollama server |
-| `ci/baseline.local.json` | no secret (forks, not configured) | `qwen2.5:3b` on a CPU Ollama inside the runner |
+| `ci/baseline.local.json` | no secret (forks, not configured) | `qwen2.5:3b` on a CPU Ollama inside the runner, first 5 questions only (~6 min each on a runner) |
 
 Neither file is committed yet on purpose: a baseline has to be measured, with exactly the CI
 configuration (the pinned `SNAPSHOT_SOURCE` corpus, the same model for both tiers, web fallback

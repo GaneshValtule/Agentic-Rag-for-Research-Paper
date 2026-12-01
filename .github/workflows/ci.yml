@@ -5,7 +5,7 @@ name: CI
 #   tests           unit tests with a Postgres service container
 #   lambda-package  build the Lambda zips, check size limits, import them on arm64, lint the SAM template
 #   image           Docker image (optional self-hosted path) + prod compose / Caddyfile validation
-#   eval-subset     20-question evaluation gate against ci/baseline.json
+#   eval-subset     20-question evaluation gate against ci/baseline.<remote|local>.json (5 on the CPU fallback)
 # Deploy (.github/workflows/deploy.yml) runs after this succeeds on main.
 on:
   push:
@@ -186,7 +186,8 @@ jobs:
       contents: read
     env:
       SYSTEM: ${{ vars.EVAL_SYSTEM || 'agent' }}    # plain | plain_hybrid | agent_nocheck | agent
-      EVAL_SUBSET: "20"
+      EVAL_SUBSET: "20"         # with your Ollama server
+      EVAL_SUBSET_LOCAL: "5"    # CPU fallback: ~6 min a question on a runner, a smoke test only
       EVAL_MARGIN: "0.05"
       SNAPSHOT_SOURCE: ${{ vars.SNAPSHOT_SOURCE }}   # pinned corpus, e.g. gh-release:index-20261201
       # Your Ollama server (secret). Without it (forks, not configured) the job falls back to a
@@ -221,7 +222,13 @@ jobs:
             msg="Repository variable SNAPSHOT_SOURCE is not set (no pinned corpus snapshot) - eval subset skipped. See docs/deploy.md."
             echo "::notice title=Eval subset skipped::$msg"; echo "- $msg" >> "$GITHUB_STEP_SUMMARY"; run=false
           fi
-          if [ -n "$REMOTE_OLLAMA_URL" ]; then llm=remote; model="$REMOTE_MODEL"; else llm=local; model="$LOCAL_MODEL"; fi
+          if [ -n "$REMOTE_OLLAMA_URL" ]; then
+            llm=remote; model="$REMOTE_MODEL"; subset="$EVAL_SUBSET"
+          else
+            llm=local; model="$LOCAL_MODEL"; subset="$EVAL_SUBSET_LOCAL"
+            msg="OLLAMA_URL secret not set - CPU fallback with $LOCAL_MODEL on $subset questions (smoke test, not comparable to the README results)."
+            echo "::notice title=Eval on CPU fallback::$msg"; echo "- $msg" >> "$GITHUB_STEP_SUMMARY"
+          fi
           baseline="ci/baseline.${llm}.json"
           if [ -f "$baseline" ]; then
             has_baseline=true
@@ -231,7 +238,7 @@ jobs:
             echo "::warning title=No CI baseline::$msg"; echo "- $msg" >> "$GITHUB_STEP_SUMMARY"
           fi
           {
-            echo "run=$run"; echo "llm=$llm"; echo "model=$model"
+            echo "run=$run"; echo "llm=$llm"; echo "model=$model"; echo "subset=$subset"
             echo "baseline=$baseline"; echo "has_baseline=$has_baseline"
           } >> "$GITHUB_OUTPUT"
 
@@ -292,11 +299,11 @@ jobs:
         if: steps.pre.outputs.run == 'true'
         run: bash scripts/snapshot_restore.sh "$SNAPSHOT_SOURCE"
 
-      - name: Run ${{ env.EVAL_SUBSET }}-question subset (${{ env.SYSTEM }})
+      - name: Run ${{ steps.pre.outputs.subset }}-question subset (${{ env.SYSTEM }})
         if: steps.pre.outputs.run == 'true'
         run: |
           mkdir -p results/ci
-          args=(--system "$SYSTEM" --subset "$EVAL_SUBSET" --out results/ci)
+          args=(--system "$SYSTEM" --subset "${{ steps.pre.outputs.subset }}" --out results/ci)
           if [ "${{ steps.pre.outputs.has_baseline }}" = true ]; then
             args+=(--baseline "${{ steps.pre.outputs.baseline }}" --margin "$EVAL_MARGIN")
           fi
